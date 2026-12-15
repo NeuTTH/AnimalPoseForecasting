@@ -172,6 +172,12 @@ def simulate(
                   'pose': pred_pose[agent_ids, None, curr_frame],
                   'sensory': sensory[agent_ids]
                   }
+        # inputs that do not depend on the simulated motion (labmouse 'context': sex), as in the data, already
+        # processed (all their operations recorded as applied)
+        for key, data in dataset.inputs.items():
+            if key not in inputs:
+                inputs[key] = Data(key, data.array[agent_ids, start_frame + curr_frame][:, None],
+                                   list(data.operations))
         inputs_proc = apply_opers_from_data(dataset.inputs, inputs)
         curr_in = np.concatenate(list(inputs_proc.values()), axis=-1)
 

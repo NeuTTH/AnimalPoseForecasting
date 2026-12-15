@@ -80,6 +80,8 @@
     "vision_heading": "body",
     "_comment_pose_label": "labmouse: the continuous labels, 'velocity' (the change of each body-relative keypoint from t to t + 1, upstream) or 'next' (its value at t + 1: rollouts take the predicted body shape as it is instead of adding up changes); the previous-movement inputs stay changes either way",
     "pose_label": "velocity",
+    "_comment_context_sex": "labmouse: add a context input group, [own is male, partner is male] per mouse, constant per session, from the converter's <split>_sessions.csv beside the data (the first of the plan's per-session context tokens)",
+    "context_sex": false,
     "p_add_input_noise": 0,
     "input_noise_sigma": null,
     "_comment_all_discretize_epsilon": "smallest bin for each label, related to tracking noise, in cm/frame and rad/frame: about the still-mouse noise in a center step, 0.27 px or 0.037 cm per frame (data-checks/tracking_noise.py in the project dir)",

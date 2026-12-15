@@ -162,8 +162,28 @@ def load_data(
     assert data['X'].shape[0] == len(C.ALL_KEYPOINTNAMES), f"{filename}: X has {data['X'].shape[0]} keypoints"
     if len(C.keptkpidx) < len(C.ALL_KEYPOINTNAMES):
         data['X'] = np.ascontiguousarray(data['X'][C.keptkpidx])
+    if config.get('context_sex'):
+        return data['X'], data['ids'], data['isstart'], data['isdata'], data['useoutputmask'], data['y'], \
+            data['categories'], data['arenabounds'], data['videoidx']
     return data['X'], data['ids'], data['isstart'], data['isdata'], data['useoutputmask'], data['y'], \
         data['categories'], data['arenabounds']
+
+
+def sex_context(npzfile: str, videoidx: np.ndarray, n_agents: int) -> np.ndarray:
+    """ labmouse (config context_sex): each mouse's own sex and its partner's, (n_agents, n_frames, 2) float array of
+    [own is male, partner is male], from the sessions table the project's converter (vfport) writes beside the data,
+    <npz stem>_sessions.csv (columns videoidx, sex_0, sex_1; one row per video).  Flip augmentation's copies have
+    videoidx offset by the largest videoidx + 1; they are mapped back. """
+    import csv
+    path = npzfile[:-len('.npz')] + '_sessions.csv'
+    rows = {int(r['videoidx']): (r['sex_0'], r['sex_1']) for r in csv.DictReader(open(path))}
+    n_vid = max(rows) + 1
+    v = np.asarray(videoidx).reshape(-1) % n_vid
+    assert all(int(x) in rows for x in np.unique(v)), f'{path} lacks some videos'
+    male = np.array([[rows[int(x)][a] == 'male' for a in range(2)] for x in range(n_vid)], dtype=np.float32)
+    assert n_agents == 2, 'sex context is for pairs'
+    own = male[v].T                                                    # (2, n_frames)
+    return np.stack([own, own[::-1]], axis=-1)                         # [own, partner]
 
 
 def make_dataset(
@@ -203,8 +223,12 @@ def make_dataset(
     """
     # the sensory settings this config chooses (wall_touch), here since overrides are applied after read_config
     apply_config(config)
-    Xkp, ids, isstart, isdata, useoutputmask, labels, categories, arena_bounds = \
-        load_data(config, config[filename], debug=debug)
+    loaded = load_data(config, config[filename], debug=debug)
+    Xkp, ids, isstart, isdata, useoutputmask, labels, categories, arena_bounds = loaded[:8]
+    # labmouse: constant per-session context inputs (no operations: binary, used as they are)
+    context = None
+    if config.get('context_sex'):
+        context = Data('context', sex_context(config[filename], loaded[8], Xkp.shape[-1]), [])
 
     LOG.info('Computing input and label features for dataset...')
     track = Data('keypoints', Xkp.T, [])
@@ -243,7 +267,8 @@ def make_dataset(
 
     if ref_dataset is not None:
         dataset = Dataset(
-            inputs=apply_opers_from_data(ref_dataset.inputs, {'velocity': velocity, 'pose': pose, 'sensory': sensory}),
+            inputs=apply_opers_from_data(ref_dataset.inputs, {'velocity': velocity, 'pose': pose, 'sensory': sensory,
+                                                              **({'context': context} if context is not None else {})}),
             labels=apply_opers_from_data(ref_dataset.labels, {'velocity': label_source}),
             **args
         )
@@ -251,7 +276,8 @@ def make_dataset(
             ('inputs' in config['dataset_params']) and ('labels' in config['dataset_params']):
         dataset = Dataset(
             inputs=apply_opers_from_data_params(config['dataset_params']['inputs'],
-                                                {'velocity': velocity, 'pose': pose, 'sensory': sensory}),
+                                                {'velocity': velocity, 'pose': pose, 'sensory': sensory,
+                                                 **({'context': context} if context is not None else {})}),
             labels=apply_opers_from_data_params(config['dataset_params']['labels'], {'velocity': label_source}),
             **args
         )
@@ -290,6 +316,8 @@ def make_dataset(
             'pose': Zscore()(Subset(C.featrelative)(pose)),
             'sensory': Zscore()(sensory),
         }
+        if context is not None:
+            inputs['context'] = context
 
         dataset = Dataset(
             inputs=inputs,

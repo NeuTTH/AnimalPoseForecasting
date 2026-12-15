@@ -575,3 +575,48 @@ def test_make_dataset_pose_label_next_labels_the_next_relative_pose(monkeypatch)
         assert not any(isinstance(o, em.VelocityNextPose) for o in vin.operations)
     finally:
         mc.apply_config({})
+
+
+def test_sex_context_maps_videos_and_flipped_copies(tmp_path):
+    """ context_sex: [own is male, partner is male] per mouse and frame, from <stem>_sessions.csv; flipped copies
+    (videoidx + n_videos) map back to their video. """
+    from experiments.mouse import sex_context
+    (tmp_path / 'd_sessions.csv').write_text('videoidx,sex_0,sex_1\n0,male,female\n1,female,female\n')
+    v = np.array([0, 0, 1, 2, 3])                                  # 2, 3: the flipped copies of 0, 1
+    c = sex_context(str(tmp_path / 'd.npz'), v[:, None], 2)
+    assert c.shape == (2, 5, 2)
+    assert c[0, :, 0].tolist() == [1, 1, 0, 1, 0] and c[0, :, 1].tolist() == [0, 0, 0, 0, 0]
+    assert c[1, :, 0].tolist() == [0, 0, 0, 0, 0] and c[1, :, 1].tolist() == [1, 1, 0, 1, 0]
+
+
+def test_make_dataset_adds_the_sex_context_input(monkeypatch, tmp_path):
+    """ config context_sex adds an input group 'context' with no operations; without it there is none. """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    from types import SimpleNamespace
+    rng = np.random.default_rng(9)
+    T = 60
+    X = np.stack([np.stack([straight_mouse(.3 * t, 0., 0.), straight_mouse(20., .2 * t, 1.)], -1)
+                  for t in range(T)], axis=2) + rng.normal(scale=.03, size=(2, 12, T, 2))
+    X = np.moveaxis(X, 0, 1)
+    ids = np.tile([[0, 1]], (T, 1))
+    isstart = np.zeros((T, 2), bool); isstart[0] = True
+    ones = np.ones((T, 2), bool)
+    bounds = np.tile([-1000., 1000., -1000., 1000.], (T, 1))
+    (tmp_path / 'train_sessions.csv').write_text('videoidx,sex_0,sex_1\n0,female,male\n')
+    base = (X, ids, isstart, ones, ones, np.zeros((0, T, 2)), [], bounds)
+    monkeypatch.setattr(em, 'load_data', lambda config, filename, debug=False:
+                        base + ((np.zeros((T, 1), int),) if config.get('context_sex') else ()))
+    monkeypatch.setattr(em, 'Dataset', lambda inputs, labels, **kw:
+                        SimpleNamespace(inputs=inputs, labels=labels, get_params=lambda: {}))
+    cfg = {'intrainfile': str(tmp_path / 'train.npz'), 'contextl': 16, 'discreteidx': [0, 1, 2],
+           'discretize_nbins': 5, 'discretize_epsilon': np.array([.01, .01, .01])}
+    try:
+        mc.apply_config({})
+        assert 'context' not in em.make_dataset(cfg, 'intrainfile', debug=False).inputs
+        ds = em.make_dataset(dict(cfg, context_sex=True), 'intrainfile', debug=False)
+        c = ds.inputs['context']
+        assert c.operations == [] and c.array.shape == (2, T, 2)
+        assert np.all(c.array[0] == [0, 1]) and np.all(c.array[1] == [1, 0])     # mouse 0 female, mouse 1 male
+    finally:
+        mc.apply_config({})
