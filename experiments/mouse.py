@@ -177,12 +177,17 @@ def sex_context(npzfile: str, videoidx: np.ndarray, n_agents: int) -> np.ndarray
     import csv
     path = npzfile[:-len('.npz')] + '_sessions.csv'
     rows = {int(r['videoidx']): (r['sex_0'], r['sex_1']) for r in csv.DictReader(open(path))}
-    n_vid = max(rows) + 1
-    v = np.asarray(videoidx).reshape(-1) % n_vid
-    assert all(int(x) in rows for x in np.unique(v)), f'{path} lacks some videos'
-    male = np.array([[rows[int(x)][a] == 'male' for a in range(2)] for x in range(n_vid)], dtype=np.float32)
+    # videoidx is numbered across splits (val starts after train); flipped copies are offset by the largest + 1
+    maxv = max(rows)
+    v = np.asarray(videoidx).reshape(-1)
+    v = np.where(v > maxv, v - (maxv + 1), v)
+    missing = set(np.unique(v).tolist()) - set(rows)
+    assert not missing, f'{path} lacks videos {sorted(missing)[:5]}'
     assert n_agents == 2, 'sex context is for pairs'
-    own = male[v].T                                                    # (2, n_frames)
+    lut = np.zeros((maxv + 1, 2), np.float32)
+    for k, sx in rows.items():
+        lut[k] = [sx[0] == 'male', sx[1] == 'male']
+    own = lut[v].T                                                     # (2, n_frames)
     return np.stack([own, own[::-1]], axis=-1)                         # [own, partner]
 
 

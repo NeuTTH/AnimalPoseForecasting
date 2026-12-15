@@ -587,6 +587,10 @@ def test_sex_context_maps_videos_and_flipped_copies(tmp_path):
     assert c.shape == (2, 5, 2)
     assert c[0, :, 0].tolist() == [1, 1, 0, 1, 0] and c[0, :, 1].tolist() == [0, 0, 0, 0, 0]
     assert c[1, :, 0].tolist() == [0, 0, 0, 0, 0] and c[1, :, 1].tolist() == [1, 1, 0, 1, 0]
+    # a split numbered from 40 (as val is), flipped copies at 40 + 41 + i
+    (tmp_path / 'v_sessions.csv').write_text('videoidx,sex_0,sex_1\n40,female,male\n41,female,female\n')
+    c = sex_context(str(tmp_path / 'v.npz'), np.array([40, 41, 82, 83])[:, None], 2)
+    assert c[1, :, 0].tolist() == [1, 0, 1, 0] and c[0, :, 1].tolist() == [1, 0, 1, 0]
 
 
 def test_make_dataset_adds_the_sex_context_input(monkeypatch, tmp_path):
