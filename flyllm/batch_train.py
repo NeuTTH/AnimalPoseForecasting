@@ -179,7 +179,20 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     train_args['lr_scheduler'] = res['lr_scheduler']
     train_args['start_epoch'] = res['epoch']
     train_args['savefilestr'] = os.path.join(out_model_dir_path, run_name)
+    train_args['input_noise'] = input_noise_from_config(config, train_dataset)
+    if train_args['input_noise'] is not None:
+        LOG.info(f"Training input noise: {train_args['input_noise']}")
     train(**train_args)
+
+
+def input_noise_from_config(config: dict, dataset) -> dict | None:
+    """ config['train_input_noise'], {'group': input name, 'sigma': float, 'p': float}, as train()'s input_noise
+    argument, with the group's feature range from dataset.input_idx; None if absent or null. """
+    spec = config.get('train_input_noise')
+    if not spec:
+        return None
+    start, stop = dataset.input_idx[spec['group']]
+    return {'start': int(start), 'stop': int(stop), 'sigma': float(spec['sigma']), 'p': float(spec['p'])}
 
 
 def main():

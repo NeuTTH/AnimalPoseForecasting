@@ -106,3 +106,30 @@ def test_training_step_count():
 
 if __name__ == '__main__':
     testing_utils.run_as_script(globals())
+
+
+def test_add_input_noise_touches_only_the_chosen_features_and_share_of_frames():
+    """ add_input_noise perturbs only features [start, stop), at about a share p of frames, with sd sigma, and does
+    not modify its input. """
+    import torch
+    from apf.training import add_input_noise
+    g = torch.Generator().manual_seed(0)
+    x = torch.zeros(64, 256, 30)
+    y = add_input_noise(x, 5, 12, sigma=2.0, p=0.3, generator=g)
+    assert torch.count_nonzero(x) == 0
+    assert torch.count_nonzero(y[..., :5]) == 0 and torch.count_nonzero(y[..., 12:]) == 0
+    noisy = (y[..., 5:12] != 0).any(-1)
+    assert abs(noisy.float().mean().item() - 0.3) < 0.01
+    assert abs(y[..., 5:12][noisy].std().item() - 2.0) < 0.05
+    assert torch.equal(add_input_noise(x, 5, 12, 2.0, 0.0), x)
+
+
+def test_input_noise_from_config_maps_the_group_to_its_features():
+    """ batch_train reads config['train_input_noise'] = {group, sigma, p} into train()'s input_noise. """
+    from types import SimpleNamespace
+    from flyllm.batch_train import input_noise_from_config
+    ds = SimpleNamespace(input_idx={'velocity': [0, 25], 'pose': [25, 47]})
+    assert input_noise_from_config({}, ds) is None
+    assert input_noise_from_config({'train_input_noise': None}, ds) is None
+    assert input_noise_from_config({'train_input_noise': {'group': 'velocity', 'sigma': 1, 'p': 0.5}}, ds) == \
+        {'start': 0, 'stop': 25, 'sigma': 1.0, 'p': 0.5}

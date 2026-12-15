@@ -155,6 +155,32 @@ def count_training_steps(train_dataloader: DataLoader, epoch_count: int) -> int:
     return len(train_dataloader) + round((epoch_count - 1) * mean_steps)
 
 
+def add_input_noise(x: torch.Tensor, start: int, stop: int, sigma: float, p: float,
+                    generator: torch.Generator | None = None) -> torch.Tensor:
+    """ Adds Gaussian noise to the input features [start, stop) of a batch, at a random subset of frames.
+
+    Each frame of each example is chosen independently with probability p; the chosen frames get
+    N(0, sigma^2) noise on every feature in [start, stop) (inputs are z-scored, so sigma is in standard deviations).
+    Used to make the model rely less on one input group, e.g. its own previous movement, during training only.
+
+    Args:
+        x: (batch, frames, features) inputs; not modified.
+        start, stop: the feature range to perturb.
+        sigma: noise standard deviation.
+        p: probability that a frame is perturbed.
+        generator: torch random generator (on x's device), or None for the default one.
+
+    Returns:
+        A new tensor with the noise added.
+    """
+    x = x.clone()
+    shape = x.shape[:-1] + (1,)
+    chosen = torch.rand(shape, device=x.device, generator=generator) < p
+    noise = torch.randn(x.shape[:-1] + (stop - start,), device=x.device, generator=generator, dtype=x.dtype)
+    x[..., start:stop] += noise * sigma * chosen.to(x.dtype)
+    return x
+
+
 def train(
         train_dataloader: DataLoader | None = None,
         val_dataloader: DataLoader | None = None,
@@ -177,6 +203,7 @@ def train(
         val_epoch: int = 1,
         use_compile: bool = False,
         use_sdpa_math_kernel: bool = True,
+        input_noise: dict | None = None,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
 
@@ -208,6 +235,9 @@ def train(
         max_nonfinite_steps: Training steps whose prediction, loss, or gradient norm is non-finite are skipped
             (no optimizer step) and logged. Raises RuntimeError once more than this many steps have been
             skipped in total. Defaults to 100.
+        input_noise: If not None, {'start': int, 'stop': int, 'sigma': float, 'p': float}: Gaussian noise added to
+            the training inputs' features [start, stop) at a random share p of frames (add_input_noise). Training
+            batches only; validation is unchanged. Defaults to None, no noise.
         use_autocast: If True, runs model forward passes (training and validation) under torch.autocast with
             dtype autocast_dtype. This is much faster on recent GPUs. Weights, gradients, optimizer state, and
             losses stay float32. Defaults to False.
@@ -336,12 +366,16 @@ def train(
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
 
+                train_input = example['input'].to(device=device)
+                if input_noise is not None:
+                    train_input = add_input_noise(train_input, input_noise['start'], input_noise['stop'],
+                                                  input_noise['sigma'], input_noise['p'])
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_autocast):
                     if model.input_gt_for_training:
-                        pred = train_model(example['input'].to(device=device), mask=train_src_mask,
+                        pred = train_model(train_input, mask=train_src_mask,
                                            is_causal=is_causal, gt=example['labels_discrete'].to(device=device))
                     else:
-                        pred = train_model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal)
+                        pred = train_model(train_input, mask=train_src_mask, is_causal=is_causal)
                 # compute the loss in float32
                 pred = pred_to_float32(pred)
                 # check the prediction first, since the criterion asserts on nans.  The prediction and loss

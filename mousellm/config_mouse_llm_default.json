@@ -68,6 +68,8 @@
     ],
     "_comment_discretize_nbins": "number of bins to discretize each output into",
     "discretize_nbins": 25,
+    "_comment_train_input_noise": "null, or {group: an input name such as velocity, sigma: noise sd in z units, p: share of frames}: Gaussian noise added to that input group of the training batches only (apf.training.add_input_noise)",
+    "train_input_noise": null,
     "p_add_input_noise": 0,
     "input_noise_sigma": null,
     "_comment_all_discretize_epsilon": "smallest bin for each label, related to tracking noise, in cm/frame and rad/frame: about the still-mouse noise in a center step, 0.27 px or 0.037 cm per frame (data-checks/tracking_noise.py in the project dir)",
