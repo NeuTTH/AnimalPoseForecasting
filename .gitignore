@@ -152,3 +152,7 @@ synthrat/figs
 images/*.gif
 !images/simulation_samples_*.gif
 !images/male_female_*.gif
+
+# Training outputs and logs (labmouse): kept out of git, so the uncommitted-changes check passes
+/logs/
+/runs/

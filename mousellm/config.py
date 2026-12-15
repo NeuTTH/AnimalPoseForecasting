@@ -77,8 +77,15 @@ ARENA_CENTER_PX = np.array([256., 238.86])
 # The median arena's center, in cm
 ARENA_CENTER_CM = (ARENA_CENTER_PX - ORIGIN_PX) * CM_PER_PX
 
-# Typical nose to tail base distance, in cm (44 px, median over user train)
-BODY_LENGTH_CM = 6.
+# labmouse (Falkner lab 3D data, vocal_forecasting decisions D-16, D-33, D-20): the lab's measured arena and body
+# length set the sensory ranges, and touch feels every partner keypoint. Upstream `mouse` keeps the MABe22 values
+# (52 cm arena, 6 cm body length, 5 partner touch keypoints).
+# The lab's floor is a square 63.5 x 63.5 cm (45 cm walls), the same for every session. Only the vision range uses
+# it: ARENA_SIZE_CM above stays the MABe22 arena, because it also sets CM_PER_PX.
+VISION_ARENA_SIZE_CM = 63.5
+# Typical nose to tail base distance, in cm: one constant for every session, 7.75 cm (median of the 59 pilot sessions
+# 7.74, range 6.6-8.7; MABe22 was 6 cm, 44 px)
+BODY_LENGTH_CM = 7.75
 
 SENSORY_PARAMS = {
     # vision of the other mice, from the head, in n_oma direction bins
@@ -87,15 +94,15 @@ SENSORY_PARAMS = {
     'othermice_vision_exp': .6,
     # touch: the distance from each touch keypoint to the nearest touch_other keypoint of another mouse
     'touch_kpnames': keypointnames,
-    'touch_other_kpnames': ['nose', 'neck', 'center', 'tail_base', 'tail_middle'],
+    'touch_other_kpnames': list(keypointnames),   # all 12 (MABe22: nose, neck, center, tail_base, tail_middle)
     'othermice_touch_exp': 1.3,
     # vision of the arena walls, from the head, in the same n_oma direction bins, with the shortest distance
     # to a wall in each bin (mousellm.features.compute_wall_vision)
     'wall_vision_exp': .6,
 }
 # Vision, of the other mice and of the walls, reaches across the arena diagonal, and touch one body length.
-SENSORY_PARAMS['othermice_vision_mult'] = 1. / ((np.sqrt(2.) * ARENA_SIZE_CM) ** SENSORY_PARAMS['othermice_vision_exp'])
-SENSORY_PARAMS['wall_vision_mult'] = 1. / ((np.sqrt(2.) * ARENA_SIZE_CM) ** SENSORY_PARAMS['wall_vision_exp'])
+SENSORY_PARAMS['othermice_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['othermice_vision_exp'])
+SENSORY_PARAMS['wall_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['wall_vision_exp'])
 SENSORY_PARAMS['othermice_touch_mult'] = 1. / (BODY_LENGTH_CM ** SENSORY_PARAMS['othermice_touch_exp'])
 
 # The head point vision is from: the mean of these keypoints.

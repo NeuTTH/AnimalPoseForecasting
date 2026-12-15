@@ -1,0 +1,39 @@
+{
+    "_comment": "labmouse 2-D pilot on the Falkner lab's 3D data (project vocal_forecasting, decisions D-19 (a), D-27, D-30): the body-centric model with wall vision and d_model 256, as config_mouse_llm_bodycentric_wallvision_poseonly_dmodel256_20261116.json, but on the lab pilot sessions. Inputs 335 (velocity 25, pose 22, sensory 288 = partner vision 72 + partner touch 144 + wall vision 72); the sensory ranges and touch keypoints are set in mousellm/config.py (labmouse). Settings not here are in mousellm/config_mouse_llm_default.json.",
+
+    "_comment_datadir": "train.npz / val.npz / test.npz written by the project's vfport (python -m vfport convert --out outputs/port/pilot_2026-12-14): 59 sessions, held-out-animal split 40 / 9 / 10, D-26 mask (far keypoints, heading flips), 30 Hz, fixed 63.5 cm arena",
+    "datadir": "/mnt/cup/people/tt1131/projects/vocal_forecasting/outputs/port/pilot_2026-12-14",
+
+    "_comment_dataset_cache_dir": "outside this repo, so the uncommitted-changes check is not tripped; null for no cache",
+    "dataset_cache_dir": "/mnt/cup/people/tt1131/projects/vocal_forecasting/outputs/port/dataset_cache",
+
+    "animal": "mouse",
+
+    "_comment_all_discretize_epsilon": "smallest bin of forward, sideways (cm/frame) and turn (rad/frame): our still-mouse tracking noise, 0.005-0.008 cm/frame (vocal_forecasting D-32); MABe22 used 0.03, 0.03, 0.01",
+    "all_discretize_epsilon": [0.01, 0.01, 0.004, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+
+    "_comment_bin_edges_absolute": "empty: bins are fitted on the train split in make_dataset (25 per feature, fine near zero); optimal binning later",
+    "bin_edges_absolute": {},
+
+    "_comment_d_model": "embedding dimension, smaller than the default 2048",
+    "d_model": 256,
+
+    "_comment_niterplot": "no debug plots during training, which slow it down",
+    "niterplot": 1e100,
+
+    "_comment_obs_embedding": "wall vision is embedded as the other mice's vision is",
+    "obs_embedding_types": {
+        "wall_vision": "conv2d"
+    },
+    "obs_embedding_params": {
+        "wall_vision": {
+            "channels": [
+                8,
+                16,
+                32
+            ]
+        }
+    },
+
+    "model_nickname": "labmouse_2d_pilot_20261214"
+}
