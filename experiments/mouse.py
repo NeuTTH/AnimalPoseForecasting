@@ -219,14 +219,20 @@ def make_dataset(
             indices_per_op = [discreteidx, continuousidx]
 
             zsig = zscored_velocity.operations[-1].std
+            zmu = zscored_velocity.operations[-1].mean
             bin_config = {'nbins': config['discretize_nbins'],
                           'bin_epsilon': config['discretize_epsilon'] / zsig[discreteidx]}
 
             if config.get('bin_edges_absolute'):
                 assert all(idx in config['bin_edges_absolute'] for idx in discreteidx), \
                     "Not all discreteidx are present in bin_edges_absolute"
-                bin_config['bin_edges'] = np.vstack([config['bin_edges_absolute'][featidx] / zsig[featidx]
-                                                     for featidx in discreteidx])  # nfeat x nbins + 1
+                # the edges are in the labels' raw units (as flyllm/batch_optimal_binning.py writes them); the labels
+                # are z-scored, mean included (labmouse fix: upstream divided by the sd only, which shifted every
+                # edge by the mean, e.g. 0.17 cm/frame for the mice's forward speed)
+                bin_config['bin_edges'] = np.vstack([(np.asarray(config['bin_edges_absolute'][featidx]) - zmu[featidx])
+                                                     / zsig[featidx] for featidx in discreteidx])  # nfeat x nbins + 1
+                assert bin_config['bin_edges'].shape[1] == config['discretize_nbins'] + 1, \
+                    'bin_edges_absolute must have discretize_nbins + 1 edges per feature'
 
             label_velocity = Fusion([Discretize(**bin_config), Identity()], indices_per_op)(zscored_velocity)
 

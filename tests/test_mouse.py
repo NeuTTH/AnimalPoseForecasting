@@ -458,3 +458,40 @@ def test_threaded_sensory_equals_serial(monkeypatch):
     serial = mf.compute_sensory(Xkp, 1, bounds)
     monkeypatch.setattr(mf, 'SENSORY_THREADS', 4)
     assert np.array_equal(mf.compute_sensory(Xkp, 1, bounds), serial, equal_nan=True)
+
+
+def test_bin_edges_absolute_are_in_raw_label_units(monkeypatch):
+    """ config['bin_edges_absolute'] edges are raw velocities (cm/frame, rad/frame): after make_dataset, the Discretize
+    edges times the label sd plus the label mean give them back (upstream left out the mean). """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    from apf.dataset import Zscore, Fusion, Discretize
+    rng = np.random.default_rng(4)
+    T = 400
+    x = np.cumsum(np.full(T, .3) + rng.normal(scale=.1, size=T))          # walks forward: forward mean ~0.3 cm/frame
+    one = np.stack([straight_mouse(xi, 0., 0.) for xi in x], axis=-1)            # (2, 12, T), facing +x
+    one = one + rng.normal(scale=.02, size=one.shape)
+    X = np.stack([np.moveaxis(one, 0, 1), np.moveaxis(one, 0, 1) + 20.], axis=-1)   # (12, 2, T, 2)
+    ids = np.tile([[0, 1]], (T, 1))
+    isstart = np.zeros((T, 2), bool); isstart[0] = True
+    ones = np.ones((T, 2), bool)
+    bounds = np.tile([-1000., 1000., -1000., 1000.], (T, 1))
+    monkeypatch.setattr(em, 'load_data', lambda config, filename, debug=False:
+                        (X, ids, isstart, ones, ones, np.zeros((0, T, 2)), [], bounds))
+    from types import SimpleNamespace
+    monkeypatch.setattr(em, 'Dataset', lambda inputs, labels, **kw:          # the labels are all this checks
+                        SimpleNamespace(inputs=inputs, labels=labels, get_params=lambda: {}))
+    edges = {0: [-1., -.05, .05, .2, .4, 1.], 1: [-1., -.1, -.02, .02, .1, 1.], 2: [-1., -.1, -.01, .01, .1, 1.]}
+    cfg = {'intrainfile': 'x', 'contextl': 16, 'discreteidx': [0, 1, 2], 'discretize_nbins': 5,
+           'discretize_epsilon': np.array([.01, .01, .01]), 'bin_edges_absolute': edges}
+    try:
+        mc.apply_config({})
+        ds = em.make_dataset(cfg, 'intrainfile', debug=False)
+        ops = ds.labels['velocity'].operations
+        z = [o for o in ops if isinstance(o, Zscore)][-1]
+        disc = [o for o in [o for o in ops if isinstance(o, Fusion)][-1].operations if isinstance(o, Discretize)][0]
+        assert abs(z.mean[0]) > .1                                        # the shift the old code made
+        back = disc.bin_edges * z.std[:3, None] + z.mean[:3, None]
+        assert np.allclose(back, np.array([edges[i] for i in range(3)]), atol=1e-6)
+    finally:
+        mc.apply_config({})
