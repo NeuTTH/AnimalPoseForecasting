@@ -179,6 +179,8 @@ def simulate(
                 inputs[key] = Data(key, data.array[agent_ids, start_frame + curr_frame][:, None],
                                    list(data.operations))
         inputs_proc = apply_opers_from_data(dataset.inputs, inputs)
+        # an input passed as Data (the 'context' group above) comes back as Data
+        inputs_proc = {k: (v.array if isinstance(v, Data) else v) for k, v in inputs_proc.items()}
         curr_in = np.concatenate(list(inputs_proc.values()), axis=-1)
 
         model_input[:, curr_frame, :] = torch.from_numpy(curr_in[:, 0, :].astype(np.float32)).to(device)
