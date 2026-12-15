@@ -495,3 +495,22 @@ def test_bin_edges_absolute_are_in_raw_label_units(monkeypatch):
         assert np.allclose(back, np.array([edges[i] for i in range(3)]), atol=1e-6)
     finally:
         mc.apply_config({})
+
+
+def test_every_setting_apply_config_reads_is_in_the_dataset_cache_key():
+    """ Datasets built under different labmouse settings must not share a cache file: every config entry
+    mousellm.config.apply_config reads is in flyllm.prepare.DATASET_CONFIG_KEYS. """
+    import mousellm.config as mc
+    from flyllm.prepare import DATASET_CONFIG_KEYS
+
+    class Recorder(dict):
+        seen = set()
+
+        def get(self, k, default=None):
+            self.seen.add(k)
+            return super().get(k, default)
+    try:
+        mc.apply_config(Recorder())
+    finally:
+        mc.apply_config({})
+    assert Recorder.seen and Recorder.seen <= set(DATASET_CONFIG_KEYS), Recorder.seen - set(DATASET_CONFIG_KEYS)

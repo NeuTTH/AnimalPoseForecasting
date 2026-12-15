@@ -235,9 +235,10 @@ def train(
         max_nonfinite_steps: Training steps whose prediction, loss, or gradient norm is non-finite are skipped
             (no optimizer step) and logged. Raises RuntimeError once more than this many steps have been
             skipped in total. Defaults to 100.
-        input_noise: If not None, {'start': int, 'stop': int, 'sigma': float, 'p': float}: Gaussian noise added to
-            the training inputs' features [start, stop) at a random share p of frames (add_input_noise). Training
-            batches only; validation is unchanged. Defaults to None, no noise.
+        input_noise: If not None, {'start': int, 'stop': int, 'sigma': float, 'p': float}, or a list of them: Gaussian
+            noise added to the training inputs' features [start, stop) at a random share p of frames
+            (add_input_noise), each entry drawn independently. Training batches only; validation is unchanged.
+            Defaults to None, no noise.
         use_autocast: If True, runs model forward passes (training and validation) under torch.autocast with
             dtype autocast_dtype. This is much faster on recent GPUs. Weights, gradients, optimizer state, and
             losses stay float32. Defaults to False.
@@ -367,9 +368,9 @@ def train(
             for step, example in enumerate(train_dataloader):
 
                 train_input = example['input'].to(device=device)
-                if input_noise is not None:
-                    train_input = add_input_noise(train_input, input_noise['start'], input_noise['stop'],
-                                                  input_noise['sigma'], input_noise['p'])
+                for noise in ([input_noise] if isinstance(input_noise, dict) else input_noise or []):
+                    train_input = add_input_noise(train_input, noise['start'], noise['stop'],
+                                                  noise['sigma'], noise['p'])
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_autocast):
                     if model.input_gt_for_training:
                         pred = train_model(train_input, mask=train_src_mask,

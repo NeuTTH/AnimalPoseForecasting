@@ -185,14 +185,18 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     train(**train_args)
 
 
-def input_noise_from_config(config: dict, dataset) -> dict | None:
-    """ config['train_input_noise'], {'group': input name, 'sigma': float, 'p': float}, as train()'s input_noise
-    argument, with the group's feature range from dataset.input_idx; None if absent or null. """
+def input_noise_from_config(config: dict, dataset) -> dict | list | None:
+    """ config['train_input_noise'], {'group': input name, 'sigma': float, 'p': float} or a list of them (one per
+    group, drawn independently), as train()'s input_noise argument, with each group's feature range from
+    dataset.input_idx; None if absent or null. """
     spec = config.get('train_input_noise')
     if not spec:
         return None
-    start, stop = dataset.input_idx[spec['group']]
-    return {'start': int(start), 'stop': int(stop), 'sigma': float(spec['sigma']), 'p': float(spec['p'])}
+
+    def one(s):
+        start, stop = dataset.input_idx[s['group']]
+        return {'start': int(start), 'stop': int(stop), 'sigma': float(s['sigma']), 'p': float(s['p'])}
+    return one(spec) if isinstance(spec, dict) else [one(s) for s in spec]
 
 
 def main():

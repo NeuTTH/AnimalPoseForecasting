@@ -133,3 +133,7 @@ def test_input_noise_from_config_maps_the_group_to_its_features():
     assert input_noise_from_config({'train_input_noise': None}, ds) is None
     assert input_noise_from_config({'train_input_noise': {'group': 'velocity', 'sigma': 1, 'p': 0.5}}, ds) == \
         {'start': 0, 'stop': 25, 'sigma': 1.0, 'p': 0.5}
+    # a list: one entry per group, each drawn independently in train()
+    assert input_noise_from_config({'train_input_noise': [{'group': 'velocity', 'sigma': 2, 'p': 0.75},
+                                                          {'group': 'pose', 'sigma': 0.5, 'p': 0.5}]}, ds) == \
+        [{'start': 0, 'stop': 25, 'sigma': 2.0, 'p': 0.75}, {'start': 25, 'stop': 47, 'sigma': 0.5, 'p': 0.5}]

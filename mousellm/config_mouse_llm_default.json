@@ -68,7 +68,7 @@
     ],
     "_comment_discretize_nbins": "number of bins to discretize each output into",
     "discretize_nbins": 25,
-    "_comment_train_input_noise": "null, or {group: an input name such as velocity, sigma: noise sd in z units, p: share of frames}: Gaussian noise added to that input group of the training batches only (apf.training.add_input_noise)",
+    "_comment_train_input_noise": "null, or {group: an input name such as velocity, sigma: noise sd in z units, p: share of frames}, or a list of such entries (one per group, drawn independently): Gaussian noise added to that input group of the training batches only (apf.training.add_input_noise)",
     "train_input_noise": null,
     "_comment_wall_touch": "labmouse: add 12 (one per modeled keypoint) wall-touch sensory features, clip(1 - d / body length, 0, 2) with d the keypoint's signed distance to the nearest wall (mousellm.config.apply_config)",
     "wall_touch": false,
