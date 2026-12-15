@@ -301,3 +301,29 @@ def test_animate_pose_writes_a_video():
 
 if __name__ == '__main__':
     testing_utils.run_as_script(globals())
+
+
+def test_wall_touch_is_off_by_default_and_measures_signed_distance_to_the_walls():
+    """ config['wall_touch'] adds 12 features after wall vision: clip(1 - d / body length, 0, 2) per keypoint, d the
+    signed distance to the nearest wall; off by default, which keeps the sensory layout. """
+    import mousellm.config as mc
+    from mousellm.features import get_sensory_feature_idx, compute_wall_touch, compute_sensory
+    try:
+        mc.apply_config({})
+        assert 'wall_touch' not in get_sensory_feature_idx()
+        n_off = max(v[1] for v in get_sensory_feature_idx().values())
+        mc.apply_config({'wall_touch': True})
+        idx = get_sensory_feature_idx()
+        assert idx['wall_touch'] == [n_off, n_off + 12]
+        bounds = np.array([[-10., 10., -10., 10.]])
+        X = np.zeros((1, 2, 12))
+        X[0, 0, 0] = 10.                                   # keypoint 0 on the x1 wall
+        X[0, 0, 1] = 10. + mc.BODY_LENGTH_CM / 2           # keypoint 1 half a body length past it
+        X[0, 0, 2] = 10. - mc.BODY_LENGTH_CM / 2           # keypoint 2 half a body length inside
+        wt = compute_wall_touch(X, bounds)[:, 0]
+        assert np.allclose(wt[:3], [1., 1.5, .5]) and np.allclose(wt[3:], 0.)   # the rest are 10 cm in: > 1 body
+        Xkp = np.stack([X, X + 30.])                       # two mice, the second far away
+        s = compute_sensory(Xkp, 0, bounds)
+        assert s.shape[1] == n_off + 12 and np.allclose(s[0, n_off:], wt)
+    finally:
+        mc.apply_config({})

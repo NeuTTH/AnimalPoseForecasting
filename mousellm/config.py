@@ -99,6 +99,11 @@ SENSORY_PARAMS = {
     # vision of the arena walls, from the head, in the same n_oma direction bins, with the shortest distance
     # to a wall in each bin (mousellm.features.compute_wall_vision)
     'wall_vision_exp': .6,
+    # touch of the arena walls: for each of the 12 own keypoints, clip(1 - d / BODY_LENGTH_CM, 0, 2), d its
+    # signed distance to the nearest wall (negative outside the floor box): 0 at one body length or more inside,
+    # 1 on the floor line, up to 2 at one body length past it (mousellm.features.compute_wall_touch).  Off by
+    # default; the config entry 'wall_touch' turns it on (apply_config).
+    'wall_touch': False,
 }
 # Vision, of the other mice and of the walls, reaches across the arena diagonal, and touch one body length.
 SENSORY_PARAMS['othermice_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['othermice_vision_exp'])
@@ -112,12 +117,21 @@ kptouch = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_kpnames']]
 kptouch_other = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_other_kpnames']]
 
 
+def apply_config(config: dict) -> None:
+    """ Sets the sensory settings a config chooses: config['wall_touch'] (default False).  read_config calls it;
+    code that builds datasets from a config it did not read with read_config (e.g. one stored in a model file)
+    must call it too. """
+    SENSORY_PARAMS['wall_touch'] = bool(config.get('wall_touch', False))
+
+
 def read_config(configfile, **kwargs):
     from apf.io import read_config as apf_read_config
-    return apf_read_config(
+    config = apf_read_config(
         configfile,
         default_configfile=DEFAULTCONFIGFILE,
         posenames=posenames,
         featglobal=featglobal,
         **kwargs,
     )
+    apply_config(config)
+    return config

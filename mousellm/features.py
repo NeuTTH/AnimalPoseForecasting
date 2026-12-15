@@ -11,7 +11,7 @@ import numpy as np
 from apf.utils import modrange, rotate_2d_points
 from mousellm.config import (
     SENSORY_PARAMS, kporigin, kpheading_back, kpheading_front, kprelative,
-    kphead, kpvision_other, kptouch, kptouch_other,
+    kphead, kpvision_other, kptouch, kptouch_other, keypointnames, BODY_LENGTH_CM,
 )
 
 # compute_sensory computes this many frames at a time
@@ -177,12 +177,33 @@ def compute_wall_vision(head: np.ndarray, theta: np.ndarray, arena_bounds: np.nd
     return 1. - np.minimum(1., SENSORY_PARAMS['wall_vision_mult'] * dist ** SENSORY_PARAMS['wall_vision_exp'])
 
 
+def compute_wall_touch(X: np.ndarray, arena_bounds: np.ndarray) -> np.ndarray:
+    """ Touch of the arena walls by each keypoint: clip(1 - d / BODY_LENGTH_CM, 0, 2), d the keypoint's signed
+    distance to the nearest wall (negative outside the box).
+
+    Args:
+        X: (n_frames, 2, n_keypoints) one mouse's keypoints.
+        arena_bounds: (n_frames, 4) the arena walls, (x0, x1, y0, y1).
+
+    Returns:
+        (n_keypoints, n_frames)
+    """
+    x, y = X[:, 0], X[:, 1]                                            # (n_frames, n_keypoints)
+    x0, x1, y0, y1 = (arena_bounds[:, i:i + 1] for i in range(4))
+    d = np.minimum(np.minimum(x - x0, x1 - x), np.minimum(y - y0, y1 - y))
+    return np.clip(1. - d / BODY_LENGTH_CM, 0., 2.).T
+
+
 def get_sensory_feature_idx() -> dict[str, list[int]]:
     """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns. """
     n_vision = SENSORY_PARAMS['n_oma']
     n_touch = len(kptouch) * len(kptouch_other)
-    return {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
-            'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
+    idx = {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
+           'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
+    if SENSORY_PARAMS.get('wall_touch'):
+        n = 2 * n_vision + n_touch
+        idx['wall_touch'] = [n, n + len(keypointnames)]
+    return idx
 
 
 def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
@@ -230,4 +251,7 @@ def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
         sensory[framescurr, sv[0]:sv[1]] = vision.T
         sensory[framescurr, st[0]:st[1]] = touch.T
         sensory[framescurr, sw[0]:sw[1]] = walls.T
+        if 'wall_touch' in idx:
+            wt = idx['wall_touch']
+            sensory[framescurr, wt[0]:wt[1]] = compute_wall_touch(main, arena_bounds[framescurr]).T
     return sensory
