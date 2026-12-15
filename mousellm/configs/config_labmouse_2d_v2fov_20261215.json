@@ -66,7 +66,7 @@
         "sigma": 2.0,
         "p": 0.75
     },
-    "_comment_vision_fov_deg": "D-40: mice see about 200 degrees per eye with ~40 degrees of binocular overlap ahead (Heesy 2004, via Scholl et al. reviews); the 60 degrees straight behind, hidden by the head and body, are left out",
+    "_comment_vision_fov_deg": "D-40: mice see about 200 degrees per eye with ~40 degrees of binocular overlap ahead (Heesy 2004, an estimate from eye placement); the 60 degrees straight behind, hidden by the head and body, are left out",
     "vision_fov_deg": 300,
     "_comment_vision_heading": "D-40: the eyes look along the head (ears midpoint to nose), not the body axis",
     "vision_heading": "head"
