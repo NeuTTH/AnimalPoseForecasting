@@ -138,6 +138,10 @@ def simulate(
 
         new_pose = velocity_op.invert(velocity, x0=curr_pose)[:, -1, :]
         pred_pose[agent_ids, curr_frame] = new_pose
+        # a label that is not a change (labmouse VelocityNextPose) is fed back as the change it implies, as the
+        # previous-movement input was in training
+        if hasattr(velocity_op, 'input_velocity'):
+            velocity = velocity_op.input_velocity(velocity, curr_pose)
         
         if np.isnan(new_pose).sum() > 0:
             LOG.error(f"Predicted pose contains a NaN, aborting at frame {curr_frame}.")

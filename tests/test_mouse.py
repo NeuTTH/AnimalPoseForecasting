@@ -514,3 +514,64 @@ def test_every_setting_apply_config_reads_is_in_the_dataset_cache_key():
     finally:
         mc.apply_config({})
     assert Recorder.seen and Recorder.seen <= set(DATASET_CONFIG_KEYS), Recorder.seen - set(DATASET_CONFIG_KEYS)
+
+
+def test_next_pose_labels_round_trip_and_feed_back_changes():
+    """ pose_label 'next' (VelocityNextPose): the global part is Velocity's; the relative part is the next frame's
+    relative pose; invert from x0 gives the poses back; input_velocity turns the labels into Velocity's changes. """
+    import mousellm.config as mc
+    from apf.dataset import Velocity
+    from experiments.mouse import VelocityNextPose, BodyCentricKP
+    rng = np.random.default_rng(5)
+    T = 30
+    X = np.stack([straight_mouse(.3 * t, .1 * t, .05 * t) for t in range(T)])[None]   # (1, T, 2, 12)
+    X = X + rng.normal(scale=.05, size=X.shape)
+    pose = BodyCentricKP().apply(X)                                                   # (1, T, 25)
+    vel = Velocity(featrelative=mc.featrelative, featangle=mc.featangle).apply(pose)
+    nxt = VelocityNextPose(featrelative=mc.featrelative, featangle=mc.featangle)
+    lab = nxt.apply(pose)
+    g, l = nxt.global_inds, nxt.local_inds
+    assert nxt.name == 'velocity'
+    assert np.allclose(lab[..., g], vel[..., g], equal_nan=True)
+    assert np.allclose(lab[0, :-1][:, l], pose[0, 1:][:, l])
+    back = nxt.invert(lab[:, :-1], x0=pose[:, 0])
+    assert np.allclose(back[0], pose[0, :-1], atol=1e-6)
+    fed = nxt.input_velocity(lab[:, :-1], pose[:, 0])
+    assert np.allclose(fed, vel[:, :-1], atol=1e-9)
+
+
+def test_make_dataset_pose_label_next_labels_the_next_relative_pose(monkeypatch):
+    """ config pose_label 'next': the continuous labels are the next frame's relative pose (z-scored); the
+    previous-movement inputs are still changes. """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    from types import SimpleNamespace
+    from apf.dataset import Zscore, Fusion
+    rng = np.random.default_rng(6)
+    T = 200
+    X = np.stack([np.stack([straight_mouse(.3 * t, 0., .02 * t), straight_mouse(20., .2 * t, 1.)], -1)
+                  for t in range(T)], axis=2) + rng.normal(scale=.03, size=(2, 12, T, 2))  # (2, 12, T, 2)
+    X = np.moveaxis(X, 0, 1)                                                                 # (12, 2, T, 2)
+    ids = np.tile([[0, 1]], (T, 1))
+    isstart = np.zeros((T, 2), bool); isstart[0] = True
+    ones = np.ones((T, 2), bool)
+    bounds = np.tile([-1000., 1000., -1000., 1000.], (T, 1))
+    monkeypatch.setattr(em, 'load_data', lambda config, filename, debug=False:
+                        (X, ids, isstart, ones, ones, np.zeros((0, T, 2)), [], bounds))
+    monkeypatch.setattr(em, 'Dataset', lambda inputs, labels, **kw:
+                        SimpleNamespace(inputs=inputs, labels=labels, get_params=lambda: {}))
+    cfg = {'intrainfile': 'x', 'contextl': 16, 'discreteidx': [0, 1, 2], 'discretize_nbins': 5,
+           'discretize_epsilon': np.array([.01, .01, .01]), 'pose_label': 'next'}
+    try:
+        mc.apply_config({})
+        ds = em.make_dataset(cfg, 'intrainfile', debug=False)
+        lab = ds.labels['velocity']
+        z = [o for o in lab.operations if isinstance(o, Zscore)][-1]
+        assert any(isinstance(o, em.VelocityNextPose) for o in lab.operations)
+        pose = em.BodyCentricKP().apply(np.moveaxis(X, (0, 1, 2, 3), (3, 2, 1, 0)))           # (2, T, 25)
+        cont = lab.array[..., -22:] * z.std[3:] + z.mean[3:]                                  # continuous part, raw
+        assert np.allclose(cont[:, :-1], pose[:, 1:, 3:], atol=1e-4)
+        vin = ds.inputs['velocity']
+        assert not any(isinstance(o, em.VelocityNextPose) for o in vin.operations)
+    finally:
+        mc.apply_config({})

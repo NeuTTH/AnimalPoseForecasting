@@ -12,8 +12,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from apf.dataset import (
-    Zscore, Discretize, Data, Dataset, Operation, Fusion, Subset, Roll, Identity, Velocity,
-    apply_opers_from_data, apply_opers_from_data_params
+    Zscore, Discretize, Data, Dataset, Operation, Fusion, Subset, Roll, Identity, Velocity, GlobalVelocity,
+    LocalVelocity, apply_opers_from_data, apply_opers_from_data_params
 )
 from apf.io import load_and_filter_data
 import mousellm.config as C
@@ -79,6 +79,50 @@ class BodyCentricKP(Operation):
         ids, the track ids, are unused.  The dataset metadata passes them to the pose operation, since
         experiments.flyllm.Pose needs them. """
         return pose_to_kp(pose)
+
+
+@dataclass
+class LocalNext(LocalVelocity):
+    """ labmouse: the body-relative pose at t + 1 as the label of frame t, instead of the change from t to t + 1
+    (LocalVelocity).  A rollout then takes the predicted relative pose as it is rather than adding up predicted changes,
+    so errors in the body shape do not accumulate.  NaN where LocalVelocity's is (across track starts). """
+
+    def apply(self, pose: np.ndarray, isstart: np.ndarray | None = None) -> np.ndarray:
+        return super().apply(pose, isstart=isstart) + pose
+
+    def invert(self, label: np.ndarray, x0: np.ndarray = None) -> np.ndarray:
+        """ pose[0] = x0, pose[t] = label[t - 1], as LocalVelocity.invert's pose[t] = x0 + sum(velocity[:t]). """
+        ismultiagent = label.ndim == 3
+        if not ismultiagent:
+            label = label[None, ...]
+            if x0 is not None:
+                x0 = x0[None, ...]
+        if x0 is None:
+            x0 = np.zeros((label.shape[0], label.shape[2]))
+        pose = np.concatenate([x0[:, None, :], label], axis=1)[:, :-1, :]
+        return pose if ismultiagent else pose[0]
+
+
+class VelocityNextPose(Velocity):
+    """ labmouse (config pose_label 'next'): the labels' global movement as Velocity's (forward, sideways, turn), and the
+    body-relative keypoints of the next frame (LocalNext) instead of their changes.  Named 'velocity', as the label
+    operation that apf.simulation inverts.  input_velocity gives the previous-movement input a rollout feeds back,
+    which stays a change, as in training (Velocity's). """
+
+    def __init__(self, featrelative: np.ndarray, featangle: np.ndarray = None):
+        super().__init__(featrelative, featangle)
+        is_angle = featangle[featrelative] if featangle is not None else None
+        self.fusion = Fusion(operations=[GlobalVelocity(tspred=[1]), LocalNext(is_angle=is_angle)],
+                             indices_per_op=[self.global_inds, self.local_inds])
+        self.name = 'velocity'
+
+    def input_velocity(self, label: np.ndarray, x0: np.ndarray) -> np.ndarray:
+        """ label (n_agents, n_frames, n_pose_features) and the pose before it, x0 (n_agents, n_pose_features) ->
+        the same label with the relative features as changes from x0, frame by frame. """
+        out = np.array(label, copy=True)
+        prev = np.concatenate([x0[:, None, self.local_inds], label[:, :-1, self.local_inds]], axis=1)
+        out[..., self.local_inds] = label[..., self.local_inds] - prev
+        return out
 
 
 def load_data(
@@ -178,6 +222,11 @@ def make_dataset(
 
     LOG.info('Computing velocity features...')
     velocity = Velocity(featrelative=C.featrelative, featangle=C.featangle)(pose, isstart=isstart)
+    # the labels: the same, or (labmouse, pose_label 'next') the next frame's relative pose
+    pose_label = config.get('pose_label', 'velocity') or 'velocity'
+    assert pose_label in ('velocity', 'next'), f"pose_label {pose_label} must be 'velocity' or 'next'"
+    label_source = velocity if pose_label == 'velocity' else \
+        VelocityNextPose(featrelative=C.featrelative, featangle=C.featangle)(pose, isstart=isstart)
 
     metadata = {'labels': {'velocity': {'pose': ids.T, 'velocity': pose.array}},
                 'inputs': {'pose': {'pose': ids.T},
@@ -195,7 +244,7 @@ def make_dataset(
     if ref_dataset is not None:
         dataset = Dataset(
             inputs=apply_opers_from_data(ref_dataset.inputs, {'velocity': velocity, 'pose': pose, 'sensory': sensory}),
-            labels=apply_opers_from_data(ref_dataset.labels, {'velocity': velocity}),
+            labels=apply_opers_from_data(ref_dataset.labels, {'velocity': label_source}),
             **args
         )
     elif 'dataset_params' in config and config['dataset_params'] is not None and \
@@ -203,12 +252,12 @@ def make_dataset(
         dataset = Dataset(
             inputs=apply_opers_from_data_params(config['dataset_params']['inputs'],
                                                 {'velocity': velocity, 'pose': pose, 'sensory': sensory}),
-            labels=apply_opers_from_data_params(config['dataset_params']['labels'], {'velocity': velocity}),
+            labels=apply_opers_from_data_params(config['dataset_params']['labels'], {'velocity': label_source}),
             **args
         )
     else:
         # Need to zscore before binning, otherwise bin_epsilon values need to be divided by zscore stds
-        zscored_velocity = Zscore()(velocity)
+        zscored_velocity = Zscore()(label_source)
 
         discreteidx = config['discreteidx']
 
