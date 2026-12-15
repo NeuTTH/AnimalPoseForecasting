@@ -9,6 +9,7 @@ The tests use made-up keypoints, so need no data, trained model or GPU.
 import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
 import numpy as np
+import pytest
 
 from apf.data import flip_agents, flip_arena_bounds, get_flip_idx
 from experiments.mouse import BodyCentricKP, Sensory
@@ -348,3 +349,112 @@ def test_make_dataset_applies_the_configs_wall_touch_even_when_set_after_read_co
             assert seen['wall_touch'] is value
     finally:
         mc.apply_config({})
+
+
+def test_keypoints_exclude_drops_the_tail_and_resets():
+    """ config['keypoints_exclude'] (labmouse) models a subset of the 12 keypoints: the pose, touch and wall-touch
+    layouts shrink, the skeleton loses the edges to dropped keypoints, and an empty config restores all 12. """
+    import mousellm.config as mc
+    from mousellm.features import get_sensory_feature_idx, body_centric_kp_to_pose, pose_to_kp
+    try:
+        mc.apply_config({'keypoints_exclude': ['tail_middle', 'tail_tip'], 'wall_touch': True})
+        assert mc.keypointnames == list(mc.ALL_KEYPOINTNAMES[:10]) and list(mc.keptkpidx) == list(range(10))
+        assert len(mc.posenames) == 3 + 9 * 2 == mc.nfeatures == len(mc.featrelative) == len(mc.featangle)
+        assert len(mc.skeleton_edges) == 10 and mc.skeleton_edges.max() == 9
+        idx = get_sensory_feature_idx()
+        assert idx['othermice_touch'][1] - idx['othermice_touch'][0] == 100
+        assert idx['wall_touch'][1] - idx['wall_touch'][0] == 10
+        X = np.random.default_rng(0).normal(size=(1, 5, 2, 10))
+        assert np.allclose(pose_to_kp(body_centric_kp_to_pose(X)), X)
+        with pytest.raises(AssertionError):
+            mc.apply_config({'keypoints_exclude': ['neck']})
+        mc.apply_config({})
+        assert len(mc.keypointnames) == 12 and mc.nfeatures == 25 and len(mc.skeleton_edges) == 12
+    finally:
+        mc.apply_config({})
+
+
+def test_load_data_keeps_the_modeled_keypoints(tmp_path):
+    """ The data files keep all 12 keypoints; load_data returns the modeled ones, in order. """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    rng = np.random.default_rng(1)
+    n = 40
+    X = rng.normal(size=(12, 2, n, 2)).astype(np.float32)
+    np.savez(tmp_path / 'd.npz', X=X, ids=np.tile([[0, 1]], (n, 1)), videoidx=np.zeros((n, 1), int),
+             frames=np.arange(n)[:, None], arenabounds=np.tile([-30., 30., -30., 30.], (n, 1)),
+             y=np.zeros((0, n, 2), np.float32), categories=np.array([], dtype='<U1'),
+             kpnames=np.array(mc.ALL_KEYPOINTNAMES))
+    cfg = {'discreteidx': [0, 1, 2], 'discretize_epsilon': np.array([.01, .01, .01]), 'categories': [],
+           'augment_flip': False, 'max_n_videos': None}
+    try:
+        mc.apply_config({'keypoints_exclude': ['tail_middle', 'tail_tip']})
+        Xl = em.load_data(cfg, str(tmp_path / 'd.npz'))[0]
+        assert Xl.shape[0] == 10 and np.allclose(Xl, X[:10])
+    finally:
+        mc.apply_config({})
+
+
+def test_vision_field_of_view_keeps_the_bins_ahead():
+    """ vision_fov_deg keeps the direction bins whose centres are within half the field of view of the view
+    direction, for both visions; the kept features equal those bins of the full 360-degree features. """
+    import mousellm.config as mc
+    from mousellm.features import compute_sensory, get_sensory_feature_idx
+    rng = np.random.default_rng(2)
+    Xkp = np.stack([straight_mouse(0., 0., .3), straight_mouse(8., 3., 2.)])[:, None]   # (2, 1, 2, 12)
+    Xkp = Xkp + rng.normal(scale=.01, size=(2, 5, 2, 12))
+    bounds = np.tile([-20., 20., -20., 20.], (5, 1))
+    try:
+        mc.apply_config({})
+        full = compute_sensory(Xkp, 0, bounds)
+        mc.apply_config({'vision_fov_deg': 300})
+        b = mc.vision_bins()
+        assert len(b) == 60 and b[0] == 6 and b[-1] == 65
+        part = compute_sensory(Xkp, 0, bounds)
+        idx = get_sensory_feature_idx()
+        assert idx['othermice_vision'] == [0, 60] and part.shape[1] == full.shape[1] - 24
+        assert np.allclose(part[:, :60], full[:, b])
+        t0, t1 = idx['othermice_touch']
+        assert np.allclose(part[:, t0:t1], full[:, 72:72 + t1 - t0])
+        w0, w1 = idx['wall_vision']
+        assert np.allclose(part[:, w0:w1], full[:, 72 + 144:][:, b])
+    finally:
+        mc.apply_config({})
+
+
+def test_head_view_direction_follows_the_ears_to_nose_axis():
+    """ vision_heading 'head' looks along the ears' midpoint to the nose; for a straight mouse that is its body axis,
+    so the features match 'body'; turning only the head moves what it sees. """
+    import mousellm.config as mc
+    from mousellm.features import compute_sensory, view_direction
+    X = np.stack([straight_mouse(0., 0., .7), straight_mouse(10., 0., 0.)])[:, None]      # (2, 1, 2, 12)
+    bounds = np.array([[-50., 50., -50., 50.]])
+    try:
+        mc.apply_config({})
+        body = compute_sensory(X, 0, bounds)
+        mc.apply_config({'vision_heading': 'head'})
+        assert np.allclose(view_direction(X[0]), .7)
+        assert np.allclose(compute_sensory(X, 0, bounds), body)
+        Y = X.copy()
+        head = Y[0, 0, :, [0, 1, 2]].mean(axis=0)                               # rotate nose and ears by 0.5 rad
+        c, s = np.cos(.5), np.sin(.5)
+        for k in (0, 1, 2):
+            d = Y[0, 0, :, k] - head
+            Y[0, 0, :, k] = head + [c * d[0] - s * d[1], s * d[0] + c * d[1]]
+        assert np.allclose(view_direction(Y[0]), 1.2)
+        assert not np.allclose(compute_sensory(Y, 0, bounds)[:, :72], body[:, :72])
+    finally:
+        mc.apply_config({})
+
+
+def test_threaded_sensory_equals_serial(monkeypatch):
+    """ Chunks computed in threads give the same features as one after another. """
+    import mousellm.features as mf
+    rng = np.random.default_rng(3)
+    Xkp = rng.normal(scale=10., size=(2, 1000, 2, 12))
+    bounds = np.tile([-30., 30., -30., 30.], (1000, 1))
+    monkeypatch.setattr(mf, 'SENSORY_CHUNK_N_FRAMES', 97)
+    monkeypatch.setattr(mf, 'SENSORY_THREADS', 1)
+    serial = mf.compute_sensory(Xkp, 1, bounds)
+    monkeypatch.setattr(mf, 'SENSORY_THREADS', 4)
+    assert np.array_equal(mf.compute_sensory(Xkp, 1, bounds), serial, equal_nan=True)

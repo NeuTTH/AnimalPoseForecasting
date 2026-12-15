@@ -16,7 +16,7 @@ FPS = 30
 
 # Keypoints, in the order of the MABe22 (JAX) data.  Left/right pairs must differ only in 'left'/'right',
 # for flip augmentation (apf.data.get_flip_idx).
-keypointnames = [
+ALL_KEYPOINTNAMES = (
     'nose',
     'left_ear',
     'right_ear',
@@ -29,22 +29,17 @@ keypointnames = [
     'tail_base',
     'tail_middle',
     'tail_tip',
-]
+)
+ALL_SKELETON_EDGES = (
+    (0, 1), (0, 2), (1, 3), (2, 3), (3, 6), (6, 9), (9, 10), (10, 11), (3, 4), (3, 5), (9, 7), (9, 8),
+)
+# The modeled keypoints: ALL_KEYPOINTNAMES less the config's 'keypoints_exclude' (labmouse; apply_config).  The data
+# files keep all 12; experiments.mouse.load_data keeps the modeled ones (keptkpidx).  The lists below are changed in
+# place and the arrays rebound by set_keypoints, so read the arrays as mousellm.config.<name> at call time.
+keypointnames = list(ALL_KEYPOINTNAMES)
+keptkpidx = np.arange(len(ALL_KEYPOINTNAMES), dtype=int)
 keypointidx = np.arange(len(keypointnames), dtype=int)
-skeleton_edges = np.array([
-    [0, 1],
-    [0, 2],
-    [1, 3],
-    [2, 3],
-    [3, 6],
-    [6, 9],
-    [9, 10],
-    [10, 11],
-    [3, 4],
-    [3, 5],
-    [9, 7],
-    [9, 8],
-])
+skeleton_edges = np.array(ALL_SKELETON_EDGES)
 
 # The body frame: origin at the center keypoint, y axis from the tail base to the neck.
 kporigin = keypointnames.index('center')
@@ -94,7 +89,7 @@ SENSORY_PARAMS = {
     'othermice_vision_exp': .6,
     # touch: the distance from each touch keypoint to the nearest touch_other keypoint of another mouse
     'touch_kpnames': keypointnames,
-    'touch_other_kpnames': list(keypointnames),   # all 12 (MABe22: nose, neck, center, tail_base, tail_middle)
+    'touch_other_kpnames': list(keypointnames),   # all modeled ones (MABe22: nose, neck, center, tail_base, tail_middle)
     'othermice_touch_exp': 1.3,
     # vision of the arena walls, from the head, in the same n_oma direction bins, with the shortest distance
     # to a wall in each bin (mousellm.features.compute_wall_vision)
@@ -104,6 +99,13 @@ SENSORY_PARAMS = {
     # 1 on the floor line, up to 2 at one body length past it (mousellm.features.compute_wall_touch).  Off by
     # default; the config entry 'wall_touch' turns it on (apply_config).
     'wall_touch': False,
+    # labmouse: the field of view of both visions, in degrees centred on the view direction; the n_oma direction bins
+    # whose centres lie inside it are features, the others are left out.  360 (default) keeps all n_oma; config
+    # 'vision_fov_deg' (apply_config).
+    'vision_fov_deg': 360.,
+    # the view direction: 'body' (default; the tail base to neck axis, as upstream) or 'head' (the ears' midpoint to
+    # the nose, where the eyes look); config 'vision_heading' (apply_config).
+    'vision_heading': 'body',
 }
 # Vision, of the other mice and of the walls, reaches across the arena diagonal, and touch one body length.
 SENSORY_PARAMS['othermice_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['othermice_vision_exp'])
@@ -117,15 +119,71 @@ kptouch = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_kpnames']]
 kptouch_other = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_other_kpnames']]
 
 
+def set_keypoints(exclude=()) -> None:
+    """ Models ALL_KEYPOINTNAMES less `exclude` (names): rebuilds every keypoint-derived setting of this module.  The
+    body-frame keypoints (center, neck, tail_base) and the head and vision keypoints cannot be excluded. """
+    global keptkpidx, keypointidx, skeleton_edges, featrelative, featangle, nfeatures, kporigin, kpheading_back, \
+        kpheading_front
+    exclude = list(exclude or ())
+    unknown = set(exclude) - set(ALL_KEYPOINTNAMES)
+    assert not unknown, f'unknown keypoints {sorted(unknown)}'
+    needed = {'center', 'neck', 'tail_base', 'nose', 'left_ear', 'right_ear'} | set(SENSORY_PARAMS['vision_kpnames'])
+    assert not (set(exclude) & needed), f'cannot exclude {sorted(set(exclude) & needed)}'
+    kept = [i for i, n in enumerate(ALL_KEYPOINTNAMES) if n not in exclude]
+    keptkpidx = np.array(kept, dtype=int)
+    keypointnames[:] = [ALL_KEYPOINTNAMES[i] for i in kept]
+    keypointidx = np.arange(len(keypointnames), dtype=int)
+    remap = {old: new for new, old in enumerate(kept)}
+    skeleton_edges = np.array([[remap[a], remap[b]] for a, b in ALL_SKELETON_EDGES if a in remap and b in remap])
+    kporigin = keypointnames.index('center')
+    kpheading_back = keypointnames.index('tail_base')
+    kpheading_front = keypointnames.index('neck')
+    kprelative[:] = [i for i in range(len(keypointnames)) if i != kporigin]
+    posenames[:] = ['center_x', 'center_y', 'orientation'] + \
+        [f'{keypointnames[i]}_{c}' for i in kprelative for c in ['x', 'y']]
+    featrelative = np.ones(len(posenames), dtype=bool)
+    featrelative[featglobal] = False
+    featangle = np.zeros(len(posenames), dtype=bool)
+    featangle[featthetaglobal] = True
+    nfeatures = len(posenames)
+    SENSORY_PARAMS['touch_kpnames'] = keypointnames
+    SENSORY_PARAMS['touch_other_kpnames'] = list(keypointnames)
+    kphead[:] = [keypointnames.index(x) for x in ['nose', 'left_ear', 'right_ear']]
+    kpvision_other[:] = [keypointnames.index(x) for x in SENSORY_PARAMS['vision_kpnames']]
+    kptouch[:] = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_kpnames']]
+    kptouch_other[:] = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_other_kpnames']]
+
+
+def vision_bins() -> np.ndarray:
+    """ Indices of the n_oma direction bins inside the field of view (SENSORY_PARAMS['vision_fov_deg']).  Bin b covers
+    the directions [-180 + 5 b, -180 + 5 (b + 1)) degrees from the view direction (for n_oma 72); a bin is kept if its
+    centre is within half the field of view of the view direction. """
+    n_oma = SENSORY_PARAMS['n_oma']
+    centre = -180. + (np.arange(n_oma) + .5) * 360. / n_oma
+    return np.nonzero(np.abs(centre) <= SENSORY_PARAMS['vision_fov_deg'] / 2. + 1e-9)[0]
+
+
 def apply_config(config: dict) -> None:
-    """ Sets the sensory settings a config chooses: config['wall_touch'] (default False).  read_config calls it;
+    """ Sets the settings a config chooses: 'wall_touch' (default False), 'keypoints_exclude' (default [], all 12
+    keypoints modeled), 'vision_fov_deg' (default 360) and 'vision_heading' (default 'body').  read_config calls it;
     code that builds datasets from a config it did not read with read_config (e.g. one stored in a model file)
-    must call it too. """
+    must call it too.  Missing keys reset to the defaults, so configs can be applied one after another. """
     SENSORY_PARAMS['wall_touch'] = bool(config.get('wall_touch', False))
+    fov = float(config.get('vision_fov_deg', 360.) or 360.)
+    assert 0 < fov <= 360, f'vision_fov_deg {fov} must be in (0, 360]'
+    SENSORY_PARAMS['vision_fov_deg'] = fov
+    heading = config.get('vision_heading', 'body') or 'body'
+    assert heading in ('body', 'head'), f"vision_heading {heading} must be 'body' or 'head'"
+    SENSORY_PARAMS['vision_heading'] = heading
+    set_keypoints(config.get('keypoints_exclude') or ())
 
 
 def read_config(configfile, **kwargs):
+    import json
     from apf.io import read_config as apf_read_config
+    # the keypoints set the pose names, which read_config uses to index discreteidx
+    with open(configfile) as f:
+        set_keypoints(json.load(f).get('keypoints_exclude') or ())
     config = apf_read_config(
         configfile,
         default_configfile=DEFAULTCONFIGFILE,

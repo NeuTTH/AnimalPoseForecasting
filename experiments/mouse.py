@@ -16,7 +16,8 @@ from apf.dataset import (
     apply_opers_from_data, apply_opers_from_data_params
 )
 from apf.io import load_and_filter_data
-from mousellm.config import apply_config, featangle, featrelative, keypointnames
+import mousellm.config as C
+from mousellm.config import apply_config
 from mousellm.features import body_centric_kp_to_pose, compute_sensory, get_sensory_feature_idx, pose_to_kp
 
 LOG = logging.getLogger(__name__)
@@ -103,16 +104,20 @@ def load_data(
         arena_bounds: the arena walls at each frame, (x0, x1, y0, y1), (n_frames, 4) float array
     """
     # No scale per agent: body-centric keypoints don't use one, and computing it for every track is slow.
+    # the files hold all 12 keypoints (flip augmentation pairs them by name); the modeled ones are kept after
     data, _ = load_and_filter_data(
         filename,
         config,
-        keypointnames=keypointnames,
+        keypointnames=list(C.ALL_KEYPOINTNAMES),
         debug=debug,
         n_frames_per_video=15000,
         max_n_videos=5
     )
     if 'arenabounds' not in data:
         raise ValueError(f'{filename} has no arena bounds; make it with the current mousellm/convert_mabe22.py')
+    assert data['X'].shape[0] == len(C.ALL_KEYPOINTNAMES), f"{filename}: X has {data['X'].shape[0]} keypoints"
+    if len(C.keptkpidx) < len(C.ALL_KEYPOINTNAMES):
+        data['X'] = np.ascontiguousarray(data['X'][C.keptkpidx])
     return data['X'], data['ids'], data['isstart'], data['isdata'], data['useoutputmask'], data['y'], \
         data['categories'], data['arenabounds']
 
@@ -172,7 +177,7 @@ def make_dataset(
         np.isnan(pose.array[~isdata.T])), "Pose features should be nan iff isdata == False"
 
     LOG.info('Computing velocity features...')
-    velocity = Velocity(featrelative=featrelative, featangle=featangle)(pose, isstart=isstart)
+    velocity = Velocity(featrelative=C.featrelative, featangle=C.featangle)(pose, isstart=isstart)
 
     metadata = {'labels': {'velocity': {'pose': ids.T, 'velocity': pose.array}},
                 'inputs': {'pose': {'pose': ids.T},
@@ -227,7 +232,7 @@ def make_dataset(
 
         inputs = {
             'velocity': Zscore()(Roll(dt=1)(velocity)),
-            'pose': Zscore()(Subset(featrelative)(pose)),
+            'pose': Zscore()(Subset(C.featrelative)(pose)),
             'sensory': Zscore()(sensory),
         }
 

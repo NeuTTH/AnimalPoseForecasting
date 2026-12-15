@@ -4,18 +4,21 @@ Keypoint arrays here are (n_agents, n_frames, 2, n_keypoints), the layout of the
 experiments/mouse.py, with positions in cm.  The arena's walls are an axis-aligned box per frame,
 (x0, x1, y0, y1) in cm, which mousellm/arena.py estimates for each sequence.
 """
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+import mousellm.config as C
 from apf.utils import modrange, rotate_2d_points
-from mousellm.config import (
-    SENSORY_PARAMS, kporigin, kpheading_back, kpheading_front, kprelative,
-    kphead, kpvision_other, kptouch, kptouch_other, keypointnames, BODY_LENGTH_CM,
-)
+from mousellm.config import SENSORY_PARAMS, BODY_LENGTH_CM
 
 # compute_sensory computes this many frames at a time
 SENSORY_CHUNK_N_FRAMES = 100000
+# and this many chunks at once, in threads (numpy releases the GIL in its array operations): the environment
+# variable APF_SENSORY_THREADS, else 8.  The features do not depend on it.
+SENSORY_THREADS = int(os.environ.get('APF_SENSORY_THREADS', 8))
 
 
 def body_centric_kp(Xkp: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -30,8 +33,8 @@ def body_centric_kp(Xkp: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
         theta: (n_agents, n_frames) orientation, the angle of the tail base to neck vector minus pi/2, as
             for the flies.
     """
-    origin = Xkp[..., kporigin]
-    vec = Xkp[..., kpheading_front] - Xkp[..., kpheading_back]
+    origin = Xkp[..., C.kporigin]
+    vec = Xkp[..., C.kpheading_front] - Xkp[..., C.kpheading_back]
     theta = modrange(np.arctan2(vec[..., 1], vec[..., 0]) - np.pi / 2, -np.pi, np.pi)
     # rotate_2d_points takes points on axis 0 and (x, y) on axis 1
     Xc = np.moveaxis(Xkp - origin[..., None], -1, 0)                   # (n_keypoints, n_agents, n_frames, 2)
@@ -51,7 +54,7 @@ def body_centric_kp_to_pose(Xkp: np.ndarray) -> np.ndarray:
     """
     Xn, origin, theta = body_centric_kp(Xkp)
     # (n_agents, n_frames, n_relative_keypoints, 2), flattened to x, y per keypoint
-    relative = np.swapaxes(Xn[..., kprelative], -1, -2).reshape(Xn.shape[:2] + (-1,))
+    relative = np.swapaxes(Xn[..., C.kprelative], -1, -2).reshape(Xn.shape[:2] + (-1,))
     return np.concatenate([origin, theta[..., None], relative], axis=-1)
 
 
@@ -66,9 +69,9 @@ def pose_to_kp(pose: np.ndarray) -> np.ndarray:
     """
     origin = pose[..., :2]
     theta = pose[..., 2]
-    relative = pose[..., 3:].reshape(pose.shape[:-1] + (len(kprelative), 2))
-    Xn = np.zeros(pose.shape[:-1] + (len(kprelative) + 1, 2), dtype=pose.dtype)
-    Xn[..., kprelative, :] = relative
+    relative = pose[..., 3:].reshape(pose.shape[:-1] + (len(C.kprelative), 2))
+    Xn = np.zeros(pose.shape[:-1] + (len(C.kprelative) + 1, 2), dtype=pose.dtype)
+    Xn[..., C.kprelative, :] = relative
     # rotate by -theta: rotate_2d_points takes points on axis 0 and (x, y) on axis 1
     Xr = rotate_2d_points(np.moveaxis(Xn, (-2, -1), (0, 1)), -theta)
     return np.moveaxis(Xr, (0, 1), (-1, -2)) + origin[..., None]
@@ -195,21 +198,38 @@ def compute_wall_touch(X: np.ndarray, arena_bounds: np.ndarray) -> np.ndarray:
 
 
 def get_sensory_feature_idx() -> dict[str, list[int]]:
-    """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns. """
-    n_vision = SENSORY_PARAMS['n_oma']
-    n_touch = len(kptouch) * len(kptouch_other)
+    """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns.  The two visions
+    have one feature per direction bin inside the field of view (mousellm.config.vision_bins). """
+    n_vision = len(C.vision_bins())
+    n_touch = len(C.kptouch) * len(C.kptouch_other)
     idx = {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
            'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
     if SENSORY_PARAMS.get('wall_touch'):
         n = 2 * n_vision + n_touch
-        idx['wall_touch'] = [n, n + len(keypointnames)]
+        idx['wall_touch'] = [n, n + len(C.keypointnames)]
     return idx
+
+
+def view_direction(main: np.ndarray) -> np.ndarray:
+    """ The direction one mouse looks, (n_frames,) radians: the body axis (tail base to neck) or, with
+    SENSORY_PARAMS['vision_heading'] 'head', the head axis (the ears' midpoint to the nose).
+
+    Args:
+        main: (n_frames, 2, n_keypoints) the mouse's keypoints.
+    """
+    if SENSORY_PARAMS.get('vision_heading', 'body') == 'head':
+        ears = main[..., [C.keypointnames.index('left_ear'), C.keypointnames.index('right_ear')]].mean(axis=-1)
+        v = main[..., C.keypointnames.index('nose')] - ears
+        return np.arctan2(v[:, 1], v[:, 0])
+    _, _, theta = body_centric_kp(main[None])
+    return theta[0] + np.pi / 2
 
 
 def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
                     isdata: np.ndarray | None = None) -> np.ndarray:
     """Sensory features of one mouse: vision of the other mice, touch of the other mice, then vision of the
-    arena walls.
+    arena walls (and touch of the walls, if SENSORY_PARAMS['wall_touch']).  Vision is from the head, along
+    view_direction, in the direction bins inside the field of view.
 
     Args:
         Xkp: (n_agents, n_frames, 2, n_keypoints) keypoint positions of all the mice.
@@ -231,9 +251,10 @@ def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
     sv = idx['othermice_vision']
     st = idx['othermice_touch']
     sw = idx['wall_vision']
+    bins = C.vision_bins()
     frames = np.nonzero(isdata)[0]
-    # in chunks of frames, since the intermediate arrays take a few kB per frame
-    for i0 in range(0, len(frames), SENSORY_CHUNK_N_FRAMES):
+
+    def chunk(i0):
         framescurr = frames[i0:i0 + SENSORY_CHUNK_N_FRAMES]
         X = Xkp[:, framescurr]                                          # (n_agents, n, 2, n_keypoints)
         main = X[mousenum]
@@ -242,16 +263,24 @@ def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
             # a mouse alone gets one untracked companion
             other = np.full((1,) + main.shape, np.nan)
         other = np.moveaxis(other, 0, -1)                               # (n, 2, n_keypoints, n_other)
-        _, _, theta = body_centric_kp(main[None])
-        head = main[..., kphead].mean(axis=-1)
-        facing = theta[0] + np.pi / 2
-        vision = compute_othermice_vision(head, facing, other[:, :, kpvision_other])
-        touch = compute_othermice_touch(main[..., kptouch], other[:, :, kptouch_other])
+        head = main[..., C.kphead].mean(axis=-1)
+        facing = view_direction(main)
+        vision = compute_othermice_vision(head, facing, other[:, :, C.kpvision_other])
+        touch = compute_othermice_touch(main[..., C.kptouch], other[:, :, C.kptouch_other])
         walls = compute_wall_vision(head, facing, arena_bounds[framescurr])
-        sensory[framescurr, sv[0]:sv[1]] = vision.T
+        sensory[framescurr, sv[0]:sv[1]] = vision[bins].T
         sensory[framescurr, st[0]:st[1]] = touch.T
-        sensory[framescurr, sw[0]:sw[1]] = walls.T
+        sensory[framescurr, sw[0]:sw[1]] = walls[bins].T
         if 'wall_touch' in idx:
             wt = idx['wall_touch']
             sensory[framescurr, wt[0]:wt[1]] = compute_wall_touch(main, arena_bounds[framescurr]).T
+
+    # in chunks of frames, since the intermediate arrays take a few kB per frame; chunks write disjoint rows
+    starts = range(0, len(frames), SENSORY_CHUNK_N_FRAMES)
+    if SENSORY_THREADS > 1 and len(starts) > 1:
+        with ThreadPoolExecutor(min(SENSORY_THREADS, len(starts))) as ex:
+            list(ex.map(chunk, starts))
+    else:
+        for i0 in starts:
+            chunk(i0)
     return sensory
