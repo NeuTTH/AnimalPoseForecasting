@@ -327,3 +327,24 @@ def test_wall_touch_is_off_by_default_and_measures_signed_distance_to_the_walls(
         assert s.shape[1] == n_off + 12 and np.allclose(s[0, n_off:], wt)
     finally:
         mc.apply_config({})
+
+
+def test_make_dataset_applies_the_configs_wall_touch_even_when_set_after_read_config(monkeypatch):
+    """ batch_train applies --overrideconfig after read_config, so make_dataset itself must apply the config's
+    sensory settings: an override wall_touch=True gives 12 more sensory features. """
+    import pytest
+    import mousellm.config as mc
+    import experiments.mouse as em
+    seen = {}
+
+    def fake_load_data(config, filename, debug=False):
+        seen['wall_touch'] = mc.SENSORY_PARAMS['wall_touch']
+        raise RuntimeError('stop here')
+    monkeypatch.setattr(em, 'load_data', fake_load_data)
+    try:
+        for value in (True, False):
+            with pytest.raises(RuntimeError, match='stop here'):
+                em.make_dataset({'wall_touch': value, 'intrainfile': 'x'}, 'intrainfile')
+            assert seen['wall_touch'] is value
+    finally:
+        mc.apply_config({})

@@ -16,7 +16,7 @@ from apf.dataset import (
     apply_opers_from_data, apply_opers_from_data_params
 )
 from apf.io import load_and_filter_data
-from mousellm.config import featangle, featrelative, keypointnames
+from mousellm.config import apply_config, featangle, featrelative, keypointnames
 from mousellm.features import body_centric_kp_to_pose, compute_sensory, get_sensory_feature_idx, pose_to_kp
 
 LOG = logging.getLogger(__name__)
@@ -152,6 +152,8 @@ def make_dataset(
         The same as experiments.flyllm.make_dataset returns, plus extra_data, which flyllm.prepare adds to its
         data dict.
     """
+    # the sensory settings this config chooses (wall_touch), here since overrides are applied after read_config
+    apply_config(config)
     Xkp, ids, isstart, isdata, useoutputmask, labels, categories, arena_bounds = \
         load_data(config, config[filename], debug=debug)
 
