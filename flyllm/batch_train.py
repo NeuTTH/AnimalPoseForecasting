@@ -144,6 +144,10 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     def end_iter_hook(model=None, step=None, example=None, predfn=None, **kwargs):
         if step % config['niterplot'] != 0:
             return
+        # labmouse: a decoder trained on the ground truth (decoder_type 'flattened') samples only the last frame when
+        # predicting, but the debug pose plots need a prediction per frame (a04 crashed here at step 0)
+        if getattr(model, 'input_gt_for_training', False):
+            return
         LOG.info(f'Updating debug plots at step {step}')
         with torch.no_grad():
             trainpred = predfn(example['input'].to(device=device))
