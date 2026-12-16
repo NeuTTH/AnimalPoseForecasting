@@ -126,6 +126,9 @@ def plot_fly(pose=None, kptidx=keypointidx, skelidx=skeleton_edges, fig=None, ax
     # plot_fly(x,fig=None,ax=None,kptcolors=None):
     # x is nfeatures x 2
     assert (pose is not None)
+    # labmouse: 3-D keypoints (a height row, D-44 / D-46 (f)) are drawn from above
+    if np.ndim(pose) == 2 and np.shape(pose)[1] > 2:
+        pose = np.asarray(pose)[:, :2]
     assert (kptidx is not None)
     assert (skelidx is not None)
 

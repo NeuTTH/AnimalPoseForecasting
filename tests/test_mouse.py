@@ -808,3 +808,17 @@ def test_make_dataset_anatomical_from_a_13_keypoint_file(monkeypatch, tmp_path):
         assert Xl.shape[:2] == (10, 2)
     finally:
         mc.apply_config({})
+
+
+def test_debug_plots_draw_3d_keypoints_from_above():
+    """ training's debug plots (flyllm.plotting.plot_fly) take (n_keypoints, 3) poses of the 3-D models (rearing,
+    anatomical): the height row is dropped (the a01 launch crashed here, 2026-12-15). """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from flyllm.plotting import plot_fly
+    pose = np.random.default_rng(1).normal(size=(9, 3))
+    fig, ax = plt.subplots()
+    out = plot_fly(pose, kptidx=np.arange(9), skelidx=np.array([[0, 1], [1, 2]]), ax=ax)
+    assert out[1] is not None
+    plt.close(fig)
