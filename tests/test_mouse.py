@@ -832,3 +832,24 @@ def test_flattened_decoder_mask_is_on_the_models_device():
     with torch.device('meta'):
         dec = FlattenedDecoderTransformer(32, 5, 7, d_dec=16, nhead=2, nlayers=1, d_hid=32)
     assert dec.mask.device.type == 'meta' and dec.heads[0].weight.device.type == 'meta'
+
+
+def test_anatomical_body_heading_round_trips():
+    """ anatomical_heading 'body' (a05): orientation is the tail base -> neck heading, as BodyCentricKP's, and the pelvis
+    heading becomes root_yaw; keypoints round-trip as with the pelvis heading. """
+    import mousellm.config as mc
+    from mousellm.anatomy import AnatomicalPose
+    from mousellm.features import body_centric_kp
+    try:
+        mc.apply_config(_anat_cfg())
+        kp, _, _ = _synthetic_mouse_3d(n=30, seed=5)
+        mc.apply_config({**_anat_cfg(), 'anatomical_heading': 'body'})
+        assert 'root_yaw' in mc.posenames and mc.featangle[mc.posenames.index('root_yaw')] and mc.nfeatures == 14
+        op = AnatomicalPose()
+        pose = op.apply(kp, ids=np.tile([[1, 2]], (kp.shape[1], 1)))
+        _, _, theta = body_centric_kp(kp[..., :2, :])
+        d = np.angle(np.exp(1j * (pose[..., 2] - theta)))
+        assert np.allclose(d, 0, atol=1e-6)
+        assert np.allclose(op.invert(pose[:, 4], ids=[1, 2]), kp[:, 4], atol=1e-6)
+    finally:
+        mc.apply_config({})

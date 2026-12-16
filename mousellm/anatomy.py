@@ -7,7 +7,9 @@ features (mousellm.config.anatomical_posenames), computed from 3-D keypoints (x,
 |---|---|---|
 | center_x, center_y | Trunk ('center') position | global |
 | orientation | pelvis heading (the 'bend' of the pelvis frame about the vertical) - pi/2, the convention of BodyCentricKP's
-  orientation, so the labels' forward / sideways / turn mean what they mean there | global, angle |
+  orientation, so the labels' forward / sideways / turn mean what they mean there; with config 'anatomical_heading'
+  'body', the body axis (tail base -> neck in the floor plane) - pi/2, exactly BodyCentricKP's | global, angle |
+| root_yaw | only with 'anatomical_heading' 'body': the pelvis heading relative to the body axis | relative, angle |
 | center_z | Trunk height above the floor | relative |
 | root_pitch, root_roll | the pelvis frame's flexion (+ front down) and roll (+ left side up) | relative, angles |
 | lumbar_bend, lumbar_flex, lumbar_roll | thorax relative to pelvis: about the pelvis's dorsal axis (+ front to the
@@ -162,7 +164,15 @@ def decompose(Xkp: np.ndarray) -> np.ndarray:
     else:
         cb, cr, cf = unrot(_T(Rt) @ Rs)
     center = _kp(Xkp, 'center')
-    out = {'center_x': center[..., 0], 'center_y': center[..., 1], 'orientation': modrange(h - np.pi / 2, -np.pi, np.pi),
+    if C.POSE_PARAMS.get('anatomical_heading', 'pelvis') == 'body':
+        # the movement's frame is the body axis (tail base -> neck, in the floor plane), as BodyCentricKP's; the pelvis
+        # heading is then a relative angle, root_yaw
+        b = _kp(Xkp, 'neck') - _kp(Xkp, 'tail_base')
+        theta = np.arctan2(b[..., 1], b[..., 0])
+    else:
+        theta = h
+    out = {'center_x': center[..., 0], 'center_y': center[..., 1], 'orientation': modrange(theta - np.pi / 2, -np.pi, np.pi),
+           'root_yaw': modrange(h - theta, -np.pi, np.pi),
            'center_z': center[..., 2], 'root_pitch': rp, 'root_roll': rr, 'lumbar_bend': lb, 'lumbar_flex': lf,
            'lumbar_roll': lr, 'cervical_bend': cb, 'cervical_flex': cf, 'cervical_roll': cr,
            'len_thorax': np.linalg.norm(_kp(Xkp, 'neck') - center, axis=-1),
@@ -189,7 +199,7 @@ def rebuild(pose: np.ndarray, offsets: np.ndarray) -> np.ndarray:
     names = offset_names()
     off = lambda n: offsets[..., names.index(n), :]
     zero = np.zeros_like(p['center_x'])
-    Rp = rot(p['orientation'] + np.pi / 2, p['root_roll'], p['root_pitch'])
+    Rp = rot(p['orientation'] + np.pi / 2 + p.get('root_yaw', zero), p['root_roll'], p['root_pitch'])
     Rt = Rp @ rot(p['lumbar_bend'], p['lumbar_roll'], p['lumbar_flex'])
     if skull_mode() == 'head':
         Rs = Rt @ head_rot(p['cervical_bend'], p['cervical_flex'])

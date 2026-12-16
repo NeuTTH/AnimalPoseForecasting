@@ -129,8 +129,8 @@ kptouch_other = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_other_kpn
 REARING_FEATURES = ['body_pitch', 'nose_height']
 # labmouse 'pose_repr': 'keypoints' (default; BodyCentricKP) or 'anatomical' (mousellm.anatomy: rigid segments and
 # joint angles, vocal_forecasting D-46 lane (f)); 'anatomical' needs the heights (it loads them as 'rearing' does)
-POSE_PARAMS = {'rearing': False, 'repr': 'keypoints'}
-ANATOMICAL_ANGLES = ['orientation', 'root_pitch', 'root_roll', 'lumbar_bend', 'lumbar_flex', 'lumbar_roll',
+POSE_PARAMS = {'rearing': False, 'repr': 'keypoints', 'anatomical_heading': 'pelvis'}
+ANATOMICAL_ANGLES = ['orientation', 'root_yaw', 'root_pitch', 'root_roll', 'lumbar_bend', 'lumbar_flex', 'lumbar_roll',
                      'cervical_bend', 'cervical_flex', 'cervical_roll']
 
 
@@ -138,7 +138,8 @@ def anatomical_posenames(names) -> list[str]:
     """ The anatomical pose's features for modeled keypoints `names` (mousellm.anatomy): the skull has no roll when
     it is the Head node's (D-47 (b)). """
     roll = [] if 'head' in names else ['cervical_roll']
-    return ['center_x', 'center_y', 'orientation', 'center_z', 'root_pitch', 'root_roll', 'lumbar_bend', 'lumbar_flex',
+    yaw = ['root_yaw'] if POSE_PARAMS.get('anatomical_heading', 'pelvis') == 'body' else []
+    return ['center_x', 'center_y', 'orientation', 'center_z'] + yaw + ['root_pitch', 'root_roll', 'lumbar_bend', 'lumbar_flex',
             'lumbar_roll', 'cervical_bend', 'cervical_flex'] + roll + ['len_thorax', 'len_skull']
 
 
@@ -220,8 +221,8 @@ def vision_bins() -> np.ndarray:
 def apply_config(config: dict) -> None:
     """ Sets the settings a config chooses: 'wall_touch' (default False), 'keypoints_exclude' (default [], all 12
     keypoints modeled), 'vision_fov_deg' (default 360), 'vision_heading' (default 'body') and 'rearing' (default
-    False: no height features), 'keypoints_extra' (default []: the 12 MABe22 keypoints) and 'pose_repr' (default
-    'keypoints').  read_config calls it;
+    False: no height features), 'keypoints_extra' (default []: the 12 MABe22 keypoints), 'pose_repr' (default
+    'keypoints') and 'anatomical_heading' (default 'pelvis': the movement's frame for the anatomical pose).  read_config calls it;
     code that builds datasets from a config it did not read with read_config (e.g. one stored in a model file)
     must call it too.  Missing keys reset to the defaults, so configs can be applied one after another. """
     SENSORY_PARAMS['wall_touch'] = bool(config.get('wall_touch', False))
@@ -240,6 +241,9 @@ def _set_pose_params(config: dict) -> None:
     r = config.get('pose_repr', 'keypoints') or 'keypoints'
     assert r in ('keypoints', 'anatomical'), f"pose_repr {r} must be 'keypoints' or 'anatomical'"
     POSE_PARAMS['repr'] = r
+    h = config.get('anatomical_heading', 'pelvis') or 'pelvis'
+    assert h in ('pelvis', 'body'), f"anatomical_heading {h} must be 'pelvis' or 'body'"
+    POSE_PARAMS['anatomical_heading'] = h
 
 
 def read_config(configfile, **kwargs):
