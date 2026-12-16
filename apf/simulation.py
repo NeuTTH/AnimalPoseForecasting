@@ -26,6 +26,8 @@ def simulate(
     transformed_cache: np.ndarray = None,
     sanity_check_gt_labels: bool = False,
     arena_bounds: np.ndarray | None = None,
+    floor_z: float | None = None,
+    floor_pose_index: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """ Simulates an agent given model and some initialization.
 
@@ -46,6 +48,10 @@ def simulate(
         arena_bounds: For animals whose sensory features depend on an arena that varies, such as the mice's,
             the arena at each frame of track, (n_frames, 4), as the animal's make_dataset returns it.  None for
             animals with a fixed arena, such as the flies.
+        floor_z: labmouse, 3-D keypoints (D-46 lane (f)): a floor height; a rolled-out body with a keypoint below it is
+            lifted (every keypoint, and the pose feature floor_pose_index, the root height) until its lowest keypoint
+            is on it.  None (default): no floor.
+        floor_pose_index: the pose feature that holds the root height, for floor_z.
 
     Returns:
         gt_track: ground truth 2d track at each frame. Used for first burn_in frames.
@@ -161,6 +167,13 @@ def simulate(
                 keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame:curr_frame+1, :])[:, 0]
             else:
                 keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame, :], agent_identities)
+        if floor_z is not None and keypoints.ndim == 3 and keypoints.shape[-2] == 3:
+            lift = np.maximum(0., floor_z - np.nanmin(keypoints[:, 2, :], axis=-1))      # (n_sim_agents,)
+            if np.any(lift > 0):
+                keypoints = keypoints.copy()
+                keypoints[:, 2, :] += lift[:, None]
+                if floor_pose_index is not None:
+                    pred_pose[agent_ids, curr_frame, floor_pose_index] += lift
         pred_track[agent_ids, curr_frame] = keypoints
 
         # Compute sensory information
