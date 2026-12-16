@@ -822,3 +822,13 @@ def test_debug_plots_draw_3d_keypoints_from_above():
     out = plot_fly(pose, kptidx=np.arange(9), skelidx=np.array([[0, 1], [1, 2]]), ax=ax)
     assert out[1] is not None
     plt.close(fig)
+
+
+def test_flattened_decoder_mask_is_on_the_models_device():
+    """ APF builds models inside a torch.device context (apf.models.initialize_model); the autoregressive decoder's
+    causal mask must land there too (it stayed on the CPU, and DDP refused it: a04, 2026-12-16). """
+    import torch
+    from apf.models import FlattenedDecoderTransformer
+    with torch.device('meta'):
+        dec = FlattenedDecoderTransformer(32, 5, 7, d_dec=16, nhead=2, nlayers=1, d_hid=32)
+    assert dec.mask.device.type == 'meta' and dec.heads[0].weight.device.type == 'meta'

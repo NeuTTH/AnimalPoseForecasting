@@ -579,7 +579,9 @@ class FlattenedDecoderTransformer(torch.nn.Module):
         self.final_norm = torch.nn.LayerNorm(d_dec)
         self.heads = torch.nn.ModuleList([torch.nn.Linear(d_dec, n_bins) for _ in range(n_feat)])
 
-        mask = torch.nn.Transformer.generate_square_subsequent_mask(n_feat)
+        # on the weights' device: generate_square_subsequent_mask defaults to the CPU even inside a torch.device
+        # context, and the model is built on the GPU that way without a later .to() (DDP then refused the CPU buffer)
+        mask = torch.nn.Transformer.generate_square_subsequent_mask(n_feat, device=self.heads[0].weight.device)
         self.register_buffer("mask", mask, persistent=False)
 
     def decode(self, ctx, y):
