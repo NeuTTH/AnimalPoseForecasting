@@ -8,6 +8,8 @@ The tests use made-up keypoints, so need no data, trained model or GPU.
 """
 import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
+import os
+
 import numpy as np
 import pytest
 
@@ -682,5 +684,127 @@ def test_rearing_needs_heights_in_the_data(tmp_path):
         with pytest.raises(ValueError, match='heights'):
             em.load_data({'discreteidx': [0, 1, 2], 'discretize_epsilon': np.array([.01] * 3), 'categories': [],
                           'augment_flip': False, 'max_n_videos': None}, str(tmp_path / 'd.npz'))
+    finally:
+        mc.apply_config({})
+
+
+def _anat_cfg():
+    return {'pose_repr': 'anatomical', 'keypoints_extra': ['head'],
+            'keypoints_exclude': ['tail_middle', 'tail_tip', 'left_ear', 'right_ear']}
+
+
+def _synthetic_mouse_3d(n=40, seed=0):
+    """ (A=2, n, 3, 9) keypoints of a plausible mouse in the anatomical config's order (nose, neck, forepaws, center,
+    hindpaws, tail base, head), built from random joint angles with mousellm.anatomy.rebuild. """
+    import mousellm.config as mc
+    from mousellm import anatomy
+    rng = np.random.default_rng(seed)
+    P = len(mc.posenames)
+    pose = np.zeros((2, n, P))
+    names = mc.posenames
+    def put(nm, v):
+        pose[..., names.index(nm)] = v
+    put('center_x', rng.uniform(-20, 20, (2, n))); put('center_y', rng.uniform(-20, 20, (2, n)))
+    put('orientation', rng.uniform(-np.pi, np.pi, (2, n))); put('center_z', rng.uniform(2, 5, (2, n)))
+    put('root_pitch', rng.uniform(-1., -.2, (2, n))); put('root_roll', rng.uniform(-.3, .3, (2, n)))
+    for nm in ('lumbar_bend', 'lumbar_flex', 'lumbar_roll', 'cervical_bend'):
+        put(nm, rng.uniform(-.4, .4, (2, n)))
+    put('cervical_flex', rng.uniform(.5, 1.5, (2, n)))
+    put('len_thorax', rng.uniform(3, 5, (2, n))); put('len_skull', rng.uniform(2, 3.5, (2, n)))
+    off = np.array([[-2.5, 0, 0], [-1, 1, -.5], [-1, -1, -.5], [-.5, 1, -.5], [-.5, -1, -.5], [.8, 0, .5]])
+    return anatomy.rebuild(pose, off), pose, off
+
+
+def test_extra_head_keypoint_replaces_the_ears():
+    """ keypoints_extra ['head'] (D-47 (b)): 13 keypoints in the files, 'head' last; the ears may then be excluded;
+    vision is from between the nose and the Head node, along Head -> nose; settings reset with apply_config({}). """
+    import mousellm.config as mc
+    from mousellm.features import view_direction
+    try:
+        mc.apply_config({'keypoints_extra': ['head'], 'keypoints_exclude': ['tail_middle', 'tail_tip', 'left_ear',
+                                                                            'right_ear']})
+        assert mc.ALL_KEYPOINTNAMES[-1] == 'head' and len(mc.ALL_KEYPOINTNAMES) == 13
+        assert mc.keypointnames == ['nose', 'neck', 'left_forepaw', 'right_forepaw', 'center', 'left_hindpaw',
+                                    'right_hindpaw', 'tail_base', 'head']
+        assert [mc.keypointnames[i] for i in mc.kphead] == ['nose', 'head']
+        assert ['nose', 'head'] in [[mc.keypointnames[a], mc.keypointnames[b]] for a, b in mc.skeleton_edges]
+        mc.SENSORY_PARAMS['vision_heading'] = 'head'
+        kp = np.zeros((5, 2, 9))
+        kp[:, :, mc.keypointnames.index('head')] = [0, 0]
+        kp[:, :, mc.keypointnames.index('nose')] = [0, 1]
+        assert np.allclose(view_direction(kp), np.pi / 2)
+        with pytest.raises(AssertionError):
+            mc.apply_config({'keypoints_exclude': ['left_ear']})               # no head: the ears are needed
+    finally:
+        mc.apply_config({})
+    assert len(mc.ALL_KEYPOINTNAMES) == 12 and 'head' not in mc.keypointnames
+
+
+def test_anatomical_pose_round_trips_and_constrains():
+    """ pose_repr 'anatomical' (D-46 lane (f)): keypoints built from joint angles decompose back to the same angles,
+    rebuild to the same keypoints with the per-track offsets apply fits, and constrain clips to the fitted range. """
+    import mousellm.config as mc
+    from mousellm.anatomy import AnatomicalPose
+    try:
+        mc.apply_config(_anat_cfg())
+        assert mc.posenames[:4] == ['center_x', 'center_y', 'orientation', 'center_z'] and mc.nfeatures == 13
+        assert 'cervical_roll' not in mc.posenames and mc.featangle[mc.posenames.index('cervical_flex')]
+        kp, pose, off = _synthetic_mouse_3d()
+        ids = np.tile([[3, 4]], (kp.shape[1], 1))
+        op = AnatomicalPose()
+        got = op.apply(kp, ids=ids)
+        assert np.allclose(got, pose, atol=1e-8)
+        assert set(op.offsets) == {3, 4} and np.allclose(op.offsets[3], off) and np.allclose(op.default_offsets, off)
+        back = op.invert(got[:, 7], ids=[3, 4])                                   # as apf.simulation calls it
+        assert np.allclose(back, kp[:, 7], atol=1e-8)
+        assert np.allclose(op.invert(got), kp, atol=1e-8)                        # population offsets
+        wild = got[:, 0].copy()
+        wild[:, mc.posenames.index('lumbar_bend')] = 3.
+        c = op.constrain(wild)
+        assert c[0, mc.posenames.index('lumbar_bend')] == op.hi[mc.posenames.index('lumbar_bend')]
+        assert np.array_equal(c[:, :3], wild[:, :3])                             # globals untouched
+    finally:
+        mc.apply_config({})
+
+
+def test_make_dataset_anatomical_from_a_13_keypoint_file(monkeypatch, tmp_path):
+    """ make_dataset with pose_repr 'anatomical' reads a file with the Head node and heights, builds the 13-feature
+    anatomical pose (NaN iff no data), and its labels' pose operation inverts to the modeled keypoints; a 12-keypoint
+    config reads the same file (the extra row dropped). """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    from apf.dataset import get_operation
+    try:
+        mc.apply_config(_anat_cfg())
+        kp, pose, off = _synthetic_mouse_3d(n=60, seed=3)                       # (2, n, 3, 9)
+        n = kp.shape[1]
+        names13 = list(mc.ALL_KEYPOINTNAMES)
+        X = np.zeros((13, 3, n, 2), np.float32)
+        for j, nm in enumerate(mc.keypointnames):
+            X[names13.index(nm)] = np.moveaxis(kp[:, :, :, j], (0, 1, 2), (2, 1, 0))
+        for nm in ('left_ear', 'right_ear', 'tail_middle', 'tail_tip'):        # not modeled: anywhere finite
+            X[names13.index(nm)] = X[names13.index('neck')]
+        np.savez(tmp_path / 'train.npz', X=X[:, :2], Z=X[:, 2], ids=np.tile([[0, 1]], (n, 1)),
+                 videoidx=np.zeros((n, 1), int), frames=np.arange(n)[:, None],
+                 arenabounds=np.tile([-30., 30., -30., 30.], (n, 1)), y=np.zeros((0, n, 2), np.float32),
+                 categories=np.array([], dtype='<U1'), kpnames=np.array(names13))
+        config = mc.read_config(os.path.join(os.path.dirname(mc.__file__), 'configs',
+                                             'config_labmouse_3d_anat_20261215.json'))
+        config.update({'intrainfile': str(tmp_path / 'train.npz'), 'augment_flip': False, 'contextl': 16,
+                       'max_n_videos': None})
+        from types import SimpleNamespace                                         # no training windows needed
+        monkeypatch.setattr(em, 'Dataset', lambda inputs, labels, **kw:
+                            SimpleNamespace(inputs=inputs, labels=labels, get_params=lambda: {}))
+        out = em.make_dataset(config, 'intrainfile', return_all=True, debug=False)
+        posed = out[3]
+        assert posed.array.shape == (2, n, 13) and np.allclose(posed.array, pose, atol=1e-4)
+        op = get_operation(out[0].labels['velocity'].operations, 'pose')
+        assert op is not None and hasattr(op, 'constrain')
+        assert np.allclose(op.invert(posed.array[:, 5], ids=[0, 1]), kp[:, 5], atol=1e-3)
+        mc.apply_config({'keypoints_exclude': ['tail_middle', 'tail_tip']})
+        Xl = em.load_data({'discreteidx': [0, 1, 2], 'discretize_epsilon': np.array([.01] * 3), 'categories': [],
+                           'augment_flip': False, 'max_n_videos': None},
+                          str(tmp_path / 'train.npz'))[0]
+        assert Xl.shape[:2] == (10, 2)
     finally:
         mc.apply_config({})

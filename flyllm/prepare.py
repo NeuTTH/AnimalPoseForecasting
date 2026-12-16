@@ -312,6 +312,7 @@ DATASET_CONFIG_KEYS = [
     'discreteidx', 'discretize_nbins', 'discretize_epsilon', 'all_discretize_epsilon', 'simplify_out',
     'bin_edges_absolute', 'categories', 'output_categories', 'augment_flip', 'wall_touch',
     'keypoints_exclude', 'vision_fov_deg', 'vision_heading', 'pose_label', 'context_sex', 'rearing',
+    'pose_repr', 'keypoints_extra',
 ]
 
 def _json_default(x):

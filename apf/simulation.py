@@ -137,6 +137,11 @@ def simulate(
         velocity = np.concatenate([velocity, np.zeros_like(velocity)], axis=1)
 
         new_pose = velocity_op.invert(velocity, x0=curr_pose)[:, -1, :]
+        # a pose operation may keep the rolled-out pose in range (labmouse mousellm.anatomy.AnatomicalPose clips the
+        # joint angles to the data's range)
+        pose_op = get_operation(velocity_operations, 'pose')
+        if hasattr(pose_op, 'constrain'):
+            new_pose = pose_op.constrain(new_pose)
         pred_pose[agent_ids, curr_frame] = new_pose
         # a label that is not a change (labmouse VelocityNextPose) is fed back as the change it implies, as the
         # previous-movement input was in training

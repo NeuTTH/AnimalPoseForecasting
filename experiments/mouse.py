@@ -156,7 +156,8 @@ def load_data(
         debug: Whether to use less data for debugging
 
     Returns:
-        X: (x, y) keypoint positions, (n_keypoints, 2, n_frames, n_agents) float array
+        X: (x, y) keypoint positions, (n_keypoints, 2, n_frames, n_agents) float array, or (x, y, height),
+            (n_keypoints, 3, n_frames, n_agents), with 'rearing' or pose_repr 'anatomical'
         ids: track ids, (n_frames, n_agents) int array, -1 where untracked
         isstart: whether a new track starts at each frame for each mouse, (n_frames, n_agents) bool array
         isdata: whether data should be used, (n_frames, n_agents) bool array
@@ -178,12 +179,14 @@ def load_data(
     if 'arenabounds' not in data:
         raise ValueError(f'{filename} has no arena bounds; make it with the current mousellm/convert_mabe22.py')
     assert data['X'].shape[0] == len(C.ALL_KEYPOINTNAMES), f"{filename}: X has {data['X'].shape[0]} keypoints"
-    if C.POSE_PARAMS['rearing']:
+    if C.loads_heights():
         # D-44: the heights, (12, T, n_agents), as a third coordinate; flip augmentation's mirrored copies (appended
-        # along time) swap left and right keypoints, so their heights are swapped the same way
+        # along time) swap left and right keypoints, so their heights are swapped the same way.  A file may carry
+        # more keypoints than the config models (the project's vfport --extra-nodes): only the first ones are used,
+        # as apf.io does for X.  Also for pose_repr 'anatomical', which is 3-D.
         if 'Z' not in data:
             raise ValueError(f"{filename} has no heights ('Z'); convert it with the project's vfport (D-44)")
-        Z = data['Z']
+        Z = data['Z'][:len(C.ALL_KEYPOINTNAMES)]
         if Z.shape[1] != data['X'].shape[2]:
             from apf.data import get_flip_idx
             assert 2 * Z.shape[1] == data['X'].shape[2], 'heights do not match the (flipped) keypoints'
@@ -271,7 +274,12 @@ def make_dataset(
     sensory = Sensory()(track, arena_bounds=arena_bounds, isdata=isdata)
 
     LOG.info('Computing body-centric keypoint pose features...')
-    pose = BodyCentricKP()(track)
+    if C.POSE_PARAMS['repr'] == 'anatomical':
+        # labmouse D-46 lane (f): rigid segments and joint angles; per-track offsets for rebuilding keypoints
+        from mousellm.anatomy import AnatomicalPose
+        pose = AnatomicalPose()(track, ids=ids)
+    else:
+        pose = BodyCentricKP()(track)
 
     assert not np.any(np.isnan(sensory.array[isdata.T])) and np.all(
         np.isnan(sensory.array[~isdata.T])), "Sensory features should be nan iff isdata == False"

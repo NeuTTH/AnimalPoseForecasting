@@ -220,14 +220,18 @@ def get_sensory_feature_idx() -> dict[str, list[int]]:
 
 def view_direction(main: np.ndarray) -> np.ndarray:
     """ The direction one mouse looks, (n_frames,) radians: the body axis (tail base to neck) or, with
-    SENSORY_PARAMS['vision_heading'] 'head', the head axis (the ears' midpoint to the nose).
+    SENSORY_PARAMS['vision_heading'] 'head', the head axis (the ears' midpoint to the nose, or the Head node to the
+    nose when the ears are not modeled).
 
     Args:
         main: (n_frames, 2, n_keypoints) the mouse's keypoints.
     """
     if SENSORY_PARAMS.get('vision_heading', 'body') == 'head':
-        ears = main[..., [C.keypointnames.index('left_ear'), C.keypointnames.index('right_ear')]].mean(axis=-1)
-        v = main[..., C.keypointnames.index('nose')] - ears
+        if 'left_ear' in C.keypointnames:
+            back = main[..., [C.keypointnames.index('left_ear'), C.keypointnames.index('right_ear')]].mean(axis=-1)
+        else:                                       # D-47 (b): the Head node in place of the ears
+            back = main[..., C.keypointnames.index('head')]
+        v = main[..., C.keypointnames.index('nose')] - back
         return np.arctan2(v[:, 1], v[:, 0])
     _, _, theta = body_centric_kp(main[None])
     return theta[0] + np.pi / 2

@@ -64,7 +64,8 @@ def _mouse() -> Animal:
         posenames=mousellm.config.posenames,
         featangle=mousellm.config.featangle,
         length_unit='cm',
-        dataset_source_file_names=['experiments/mouse.py', 'mousellm/config.py', 'mousellm/features.py'],
+        dataset_source_file_names=['experiments/mouse.py', 'mousellm/config.py', 'mousellm/features.py',
+                                   'mousellm/anatomy.py'],
         debug_plot_kwargs={'kptidx': mousellm.config.keypointidx, 'skelidx': mousellm.config.skeleton_edges,
                            'outnames': mousellm.config.posenames},
     )
