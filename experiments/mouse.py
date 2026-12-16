@@ -18,7 +18,8 @@ from apf.dataset import (
 from apf.io import load_and_filter_data
 import mousellm.config as C
 from mousellm.config import apply_config
-from mousellm.features import body_centric_kp_to_pose, compute_sensory, get_sensory_feature_idx, pose_to_kp
+from mousellm.features import body_centric_kp_to_pose, compute_sensory, get_sensory_feature_idx, pose_to_kp, \
+    rearing_features
 
 LOG = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ class Sensory(Operation):
     idxinfo: dict | None = None
 
     def apply(self, Xkp: np.ndarray, arena_bounds: np.ndarray, isdata: np.ndarray | None = None) -> np.ndarray:
-        """ Computes sensory features from keypoints.
+        """ Computes sensory features from keypoints (x, y; a height coordinate, D-44, is not used).
 
         Args:
             Xkp: (x, y) positions of the agents' keypoints, (n_agents, n_frames, 2, n_keypoints) float array.
@@ -49,6 +50,7 @@ class Sensory(Operation):
             sensory_data: (n_agents, n_frames, n_sensory_features) float array
         """
         self.idxinfo = get_sensory_feature_idx()
+        Xkp = Xkp[..., :2, :]
         sensory_data = None
         for mousenum in range(Xkp.shape[0]):
             feat = compute_sensory(Xkp, mousenum, arena_bounds, None if isdata is None else isdata[:, mousenum])
@@ -70,15 +72,31 @@ class BodyCentricKP(Operation):
         self.name = 'pose'
 
     def apply(self, Xkp: np.ndarray) -> np.ndarray:
-        """ Xkp: (n_agents, n_frames, 2, n_keypoints) -> (n_agents, n_frames, n_pose_features) """
-        return body_centric_kp_to_pose(Xkp)
+        """ Xkp: (n_agents, n_frames, 2 or 3, n_keypoints) -> (n_agents, n_frames, n_pose_features).  With config
+        'rearing' (D-44) the pose ends with body pitch and nose height, from the third (height) coordinate; keypoints
+        without one give NaN there. """
+        pose = body_centric_kp_to_pose(Xkp[..., :2, :])
+        if not C.POSE_PARAMS['rearing']:
+            return pose
+        if Xkp.shape[-2] >= 3:
+            extra = rearing_features(Xkp)
+        else:
+            extra = np.full(pose.shape[:-1] + (len(C.REARING_FEATURES),), np.nan)
+        return np.concatenate([pose, extra], axis=-1)
 
     def invert(self, pose: np.ndarray, ids: np.ndarray | None = None) -> np.ndarray:
-        """ pose: (..., n_pose_features) -> (..., 2, n_keypoints)
+        """ pose: (..., n_pose_features) -> (..., 2, n_keypoints), or with 'rearing' (..., 3, n_keypoints): the height
+        row holds the nose height at the nose and NaN at the other keypoints (the pose does not determine them).
 
         ids, the track ids, are unused.  The dataset metadata passes them to the pose operation, since
         experiments.flyllm.Pose needs them. """
-        return pose_to_kp(pose)
+        if not C.POSE_PARAMS['rearing']:
+            return pose_to_kp(pose)
+        n = len(C.REARING_FEATURES)
+        xy = pose_to_kp(pose[..., :-n])
+        z = np.full(xy.shape[:-2] + (1, xy.shape[-1]), np.nan, dtype=xy.dtype)
+        z[..., 0, C.keypointnames.index('nose')] = pose[..., -1]
+        return np.concatenate([xy, z], axis=-2)
 
 
 @dataclass
@@ -160,6 +178,17 @@ def load_data(
     if 'arenabounds' not in data:
         raise ValueError(f'{filename} has no arena bounds; make it with the current mousellm/convert_mabe22.py')
     assert data['X'].shape[0] == len(C.ALL_KEYPOINTNAMES), f"{filename}: X has {data['X'].shape[0]} keypoints"
+    if C.POSE_PARAMS['rearing']:
+        # D-44: the heights, (12, T, n_agents), as a third coordinate; flip augmentation's mirrored copies (appended
+        # along time) swap left and right keypoints, so their heights are swapped the same way
+        if 'Z' not in data:
+            raise ValueError(f"{filename} has no heights ('Z'); convert it with the project's vfport (D-44)")
+        Z = data['Z']
+        if Z.shape[1] != data['X'].shape[2]:
+            from apf.data import get_flip_idx
+            assert 2 * Z.shape[1] == data['X'].shape[2], 'heights do not match the (flipped) keypoints'
+            Z = np.concatenate([Z, Z[get_flip_idx(list(C.ALL_KEYPOINTNAMES))]], axis=1)
+        data['X'] = np.concatenate([data['X'], Z[:, None]], axis=1)                  # (12, 3, T, n_agents)
     if len(C.keptkpidx) < len(C.ALL_KEYPOINTNAMES):
         data['X'] = np.ascontiguousarray(data['X'][C.keptkpidx])
     if config.get('context_sex'):

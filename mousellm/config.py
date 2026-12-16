@@ -119,6 +119,12 @@ kptouch = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_kpnames']]
 kptouch_other = [keypointnames.index(x) for x in SENSORY_PARAMS['touch_other_kpnames']]
 
 
+# labmouse D-44 (config 'rearing'): two height features appended to the pose, body pitch (radians, tail base -> neck
+# above the floor plane) and nose height (cm above the floor), from the data files' 'Z' (heights of the 12 keypoints)
+REARING_FEATURES = ['body_pitch', 'nose_height']
+POSE_PARAMS = {'rearing': False}
+
+
 def set_keypoints(exclude=()) -> None:
     """ Models ALL_KEYPOINTNAMES less `exclude` (names): rebuilds every keypoint-derived setting of this module.  The
     body-frame keypoints (center, neck, tail_base) and the head and vision keypoints cannot be excluded. """
@@ -140,7 +146,8 @@ def set_keypoints(exclude=()) -> None:
     kpheading_front = keypointnames.index('neck')
     kprelative[:] = [i for i in range(len(keypointnames)) if i != kporigin]
     posenames[:] = ['center_x', 'center_y', 'orientation'] + \
-        [f'{keypointnames[i]}_{c}' for i in kprelative for c in ['x', 'y']]
+        [f'{keypointnames[i]}_{c}' for i in kprelative for c in ['x', 'y']] + \
+        (REARING_FEATURES if POSE_PARAMS['rearing'] else [])
     featrelative = np.ones(len(posenames), dtype=bool)
     featrelative[featglobal] = False
     featangle = np.zeros(len(posenames), dtype=bool)
@@ -165,7 +172,8 @@ def vision_bins() -> np.ndarray:
 
 def apply_config(config: dict) -> None:
     """ Sets the settings a config chooses: 'wall_touch' (default False), 'keypoints_exclude' (default [], all 12
-    keypoints modeled), 'vision_fov_deg' (default 360) and 'vision_heading' (default 'body').  read_config calls it;
+    keypoints modeled), 'vision_fov_deg' (default 360), 'vision_heading' (default 'body') and 'rearing' (default
+    False: no height features).  read_config calls it;
     code that builds datasets from a config it did not read with read_config (e.g. one stored in a model file)
     must call it too.  Missing keys reset to the defaults, so configs can be applied one after another. """
     SENSORY_PARAMS['wall_touch'] = bool(config.get('wall_touch', False))
@@ -175,6 +183,7 @@ def apply_config(config: dict) -> None:
     heading = config.get('vision_heading', 'body') or 'body'
     assert heading in ('body', 'head'), f"vision_heading {heading} must be 'body' or 'head'"
     SENSORY_PARAMS['vision_heading'] = heading
+    POSE_PARAMS['rearing'] = bool(config.get('rearing', False))
     set_keypoints(config.get('keypoints_exclude') or ())
 
 
@@ -183,7 +192,9 @@ def read_config(configfile, **kwargs):
     from apf.io import read_config as apf_read_config
     # the keypoints set the pose names, which read_config uses to index discreteidx
     with open(configfile) as f:
-        set_keypoints(json.load(f).get('keypoints_exclude') or ())
+        raw = json.load(f)
+    POSE_PARAMS['rearing'] = bool(raw.get('rearing', False))
+    set_keypoints(raw.get('keypoints_exclude') or ())
     config = apf_read_config(
         configfile,
         default_configfile=DEFAULTCONFIGFILE,

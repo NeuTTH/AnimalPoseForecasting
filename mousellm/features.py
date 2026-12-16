@@ -58,6 +58,14 @@ def body_centric_kp_to_pose(Xkp: np.ndarray) -> np.ndarray:
     return np.concatenate([origin, theta[..., None], relative], axis=-1)
 
 
+def rearing_features(Xkp: np.ndarray) -> np.ndarray:
+    """labmouse D-44: body pitch (radians: the tail base -> neck vector above the floor plane) and nose height (cm),
+    (n_agents, n_frames, 2), from (n_agents, n_frames, 3, n_keypoints) keypoints whose third coordinate is the height."""
+    b = Xkp[..., C.kpheading_front] - Xkp[..., C.kpheading_back]                # (..., 3)
+    pitch = np.arctan2(b[..., 2], np.sqrt(b[..., 0] ** 2 + b[..., 1] ** 2))
+    return np.stack([pitch, Xkp[..., 2, C.keypointnames.index('nose')]], axis=-1)
+
+
 def pose_to_kp(pose: np.ndarray) -> np.ndarray:
     """Inverse of body_centric_kp_to_pose.
 

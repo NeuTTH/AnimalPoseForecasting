@@ -624,3 +624,63 @@ def test_make_dataset_adds_the_sex_context_input(monkeypatch, tmp_path):
         assert np.all(c.array[0] == [0, 1]) and np.all(c.array[1] == [1, 0])     # mouse 0 female, mouse 1 male
     finally:
         mc.apply_config({})
+
+
+def test_rearing_adds_body_pitch_and_nose_height_to_the_pose(tmp_path):
+    """ config 'rearing' (D-44): the pose ends with body pitch (rad) and nose height (cm) from the files' heights 'Z';
+    load_data stacks Z as a third coordinate and swaps left/right heights in flipped copies; BodyCentricKP round trips
+    x, y and the nose height; sensory features ignore the height. """
+    import mousellm.config as mc
+    import experiments.mouse as em
+    rng = np.random.default_rng(10)
+    n = 30
+    X = rng.normal(size=(12, 2, n, 2)).astype(np.float32)
+    Z = np.abs(rng.normal(size=(12, n, 2))).astype(np.float32)
+    np.savez(tmp_path / 'd.npz', X=X, Z=Z, ids=np.tile([[0, 1]], (n, 1)), videoidx=np.zeros((n, 1), int),
+             frames=np.arange(n)[:, None], arenabounds=np.tile([-30., 30., -30., 30.], (n, 1)),
+             y=np.zeros((0, n, 2), np.float32), categories=np.array([], dtype='<U1'),
+             kpnames=np.array(mc.ALL_KEYPOINTNAMES))
+    cfg = {'discreteidx': [0, 1, 2], 'discretize_epsilon': np.array([.01, .01, .01]), 'categories': [],
+           'augment_flip': True, 'max_n_videos': None}
+    try:
+        mc.apply_config({'rearing': True, 'keypoints_exclude': ['tail_middle', 'tail_tip']})
+        assert mc.posenames[-2:] == ['body_pitch', 'nose_height'] and mc.nfeatures == 23 and mc.featrelative[-2:].all()
+        Xl = em.load_data(cfg, str(tmp_path / 'd.npz'))[0]                       # (10, 3, 2n, 2)
+        assert Xl.shape == (10, 3, 2 * n, 2)
+        assert np.allclose(Xl[:, 2, :n], Z[:10])
+        fl = np.array([mc.ALL_KEYPOINTNAMES.index(k.replace('left', 'X').replace('right', 'left').replace('X', 'right'))
+                       for k in mc.ALL_KEYPOINTNAMES[:10]])
+        assert np.allclose(Xl[:, 2, n:], Z[fl])                                    # mirrored copies: L/R heights swap
+        kp = np.moveaxis(Xl[..., :n, :], (0, 1, 2, 3), (3, 2, 1, 0)).astype(float)  # (A, T, 3, K)
+        pose = em.BodyCentricKP().apply(kp)
+        b = kp[..., mc.kpheading_front] - kp[..., mc.kpheading_back]
+        assert np.allclose(pose[..., -2], np.arctan2(b[..., 2], np.linalg.norm(b[..., :2], axis=-1)))
+        assert np.allclose(pose[..., -1], kp[..., 2, mc.keypointnames.index('nose')])
+        back = em.BodyCentricKP().invert(pose)
+        assert back.shape == kp.shape and np.allclose(back[..., :2, :], kp[..., :2, :], atol=1e-5)
+        assert np.allclose(back[..., 2, 0], kp[..., 2, 0]) and np.isnan(back[..., 2, 1:]).all()
+        bounds = np.tile([-30., 30., -30., 30.], (n, 1))
+        s3 = np.asarray(em.Sensory()(kp, arena_bounds=bounds))
+        s2 = np.asarray(em.Sensory()(kp[..., :2, :], arena_bounds=bounds))
+        assert np.array_equal(s3, s2, equal_nan=True)
+        mc.apply_config({'keypoints_exclude': ['tail_middle', 'tail_tip']})
+        assert mc.nfeatures == 21
+    finally:
+        mc.apply_config({})
+
+
+def test_rearing_needs_heights_in_the_data(tmp_path):
+    import mousellm.config as mc
+    import experiments.mouse as em
+    n = 10
+    np.savez(tmp_path / 'd.npz', X=np.zeros((12, 2, n, 2), np.float32), ids=np.tile([[0, 1]], (n, 1)),
+             videoidx=np.zeros((n, 1), int), frames=np.arange(n)[:, None],
+             arenabounds=np.tile([-30., 30., -30., 30.], (n, 1)), y=np.zeros((0, n, 2), np.float32),
+             categories=np.array([], dtype='<U1'), kpnames=np.array(mc.ALL_KEYPOINTNAMES))
+    try:
+        mc.apply_config({'rearing': True})
+        with pytest.raises(ValueError, match='heights'):
+            em.load_data({'discreteidx': [0, 1, 2], 'discretize_epsilon': np.array([.01] * 3), 'categories': [],
+                          'augment_flip': False, 'max_n_videos': None}, str(tmp_path / 'd.npz'))
+    finally:
+        mc.apply_config({})
