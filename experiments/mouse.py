@@ -196,6 +196,13 @@ def load_data(
         data['X'] = np.concatenate([data['X'], Z[:, None]], axis=1)                  # (12, 3, T, n_agents)
     if len(C.keptkpidx) < len(C.ALL_KEYPOINTNAMES):
         data['X'] = np.ascontiguousarray(data['X'][C.keptkpidx])
+    # labmouse (scaling study): the session of every frame, as its videoidx before flip augmentation (the flipped
+    # copy, appended along time, maps back to its original); make_dataset stores it on the dataset (frame_videoidx)
+    vid = np.asarray(data['videoidx']).reshape(-1)
+    if config.get('augment_flip'):
+        half = len(vid) // 2
+        vid = np.concatenate([vid[:half], vid[:half]])
+    load_data.last_frame_videoidx = vid.astype(np.int32)
     if config.get('context_sex'):
         return data['X'], data['ids'], data['isstart'], data['isdata'], data['useoutputmask'], data['y'], \
             data['categories'], data['arenabounds'], data['videoidx']
@@ -368,6 +375,7 @@ def make_dataset(
             labels={'velocity': label_velocity},
             **args
         )
+    dataset.frame_videoidx = getattr(load_data, 'last_frame_videoidx', None)
     dataset_params = dataset.get_params()
     if return_all:
         return dataset, ids, track, pose, velocity, sensory, dataset_params, isdata, isstart, useoutputmask, \

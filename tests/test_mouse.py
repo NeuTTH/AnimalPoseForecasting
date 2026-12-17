@@ -990,3 +990,118 @@ def test_compute_sensory_with_social_inputs_has_no_nan_where_there_is_data():
         assert ((h > 0).sum(1) <= (new[:, :60] > 0).sum(1) + 3).all()  # a part: about as narrow as the whole or less
     finally:
         mc.apply_config({})
+
+
+def _write_shard(path, vid, T=400, seed=0):
+    """ A vfport-format file of one session, and its <stem>_sessions.csv: two mice circling near the walls at
+    different speeds, so they meet, touch the walls and vary every input. """
+    rng = np.random.default_rng(seed)
+
+    def circling(r, w, phase, t):
+        a = phase + w * t
+        return straight_mouse(r * np.cos(a), r * np.sin(a), a + np.pi / 2)
+    X = np.stack([np.stack([circling(26., .03, 0., t), circling(23., -.02, 1. + seed, t)], -1)
+                  for t in range(T)], axis=2) + rng.normal(scale=.3, size=(2, 12, T, 2))
+    X = np.moveaxis(X, 0, 1).astype(np.float32)                                   # (12, 2, T, 2)
+    np.savez(path, X=X, ids=np.tile([[2 * vid, 2 * vid + 1]], (T, 1)), videoidx=np.full((T, 1), vid),
+             frames=np.arange(T)[:, None], arenabounds=np.tile([-31.75, 31.75, -31.75, 31.75], (T, 1)),
+             y=np.zeros((0, T, 2), np.float32), categories=np.array([], dtype='<U1'),
+             kpnames=np.array(list(keypointnames)))
+    stem = os.path.splitext(str(path))[0]
+    with open(f'{stem}_sessions.csv', 'w') as f:
+        f.write(f'videoidx,request\n{vid},User/s{vid}\n')
+
+
+def _h05_config(tmp_path, **kw):
+    import mousellm.config as mc
+    config = mc.read_config(os.path.join(os.path.dirname(mc.__file__), 'configs',
+                                         'config_labmouse_2d_v2fovbins_20261215.json'))
+    config.update({'datadir': str(tmp_path), 'intrainfilestr': 'train_a.npz', 'invalfilestr': 'val.npz',
+                   'intrainfile': str(tmp_path / 'train_a.npz'), 'invalfile': str(tmp_path / 'val.npz'),
+                   'contextl': 16, 'max_n_videos': None, 'num_workers': 0, 'batch_size': 4})
+    config.update(kw)
+    return config
+
+
+def _items(ds):
+    return [ds[i] for i in range(len(ds))]
+
+
+def _same_items(a, b):
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        for k in ('input', 'labels', 'labels_discrete', 'useoutputmask'):
+            if k in x:
+                assert np.array_equal(np.asarray(x[k]), np.asarray(y[k])), k
+
+
+def test_memmap_dataset_cache_reloads_exactly_the_built_datasets(tmp_path, monkeypatch):
+    """ dataset_cache_format 'memmap' (scaling study): the datasets' large arrays become .npy files opened
+    memory-mapped; the reloaded train and val datasets give exactly the items, chunks and parameters of the build,
+    without the intermediates. """
+    import mousellm.config as mc
+    import flyllm.prepare as fp
+    from flyllm.prepare import init_datasets
+    monkeypatch.setattr(fp, '_MEMMAP_MIN_BYTES', 0)                       # tiny test arrays go to files too
+    for name, vid in (('train_a', 0), ('val', 5)):
+        _write_shard(tmp_path / f'{name}.npz', vid, seed=vid)
+    try:
+        import torch
+
+        def seeded():                                                       # building draws random numbers
+            np.random.seed(123)
+            torch.manual_seed(456)
+        seeded()
+        c0 = _h05_config(tmp_path)
+        built = init_datasets(c0, res={'config': c0})          # one dict: building writes dataset_params into it
+        cfg = _h05_config(tmp_path, dataset_cache_dir=str(tmp_path / 'cache'), dataset_cache_format='memmap')
+        seeded()
+        first = init_datasets(cfg, res={'config': cfg})                     # builds, saves, reopens memory-mapped
+        c2 = _h05_config(tmp_path, dataset_cache_dir=str(tmp_path / 'cache'), dataset_cache_format='memmap')
+        again = init_datasets(c2, res={'config': c2})
+        for r in (first, again):
+            assert isinstance(r['train_dataset'].inputs['sensory'].array, np.memmap)
+            assert 'train_data' not in r or r.get('train_data') is None
+            assert np.array_equal(r['train_dataset'].chunk_indices, built['train_dataset'].chunk_indices)
+            _same_items(_items(r['train_dataset']), _items(built['train_dataset']))
+            _same_items(_items(r['val_dataset']), _items(built['val_dataset']))
+        assert np.array_equal(again['train_dataset'].frame_videoidx, built['train_dataset'].frame_videoidx)
+        assert set(np.unique(built['train_dataset'].frame_videoidx)) == {0}       # flipped copies map back
+    finally:
+        mc.apply_config({})
+
+
+def test_train_shards_join_parts_built_with_the_first_shards_operations(tmp_path, monkeypatch):
+    """ train_shards: the first shard fits the operations, the others reuse them; the ShardedDataset's items are
+    the parts' items; train_sessions keeps only the listed sessions; its chunk counts per start offset match
+    retiling. """
+    import mousellm.config as mc
+    from flyllm.prepare import init_datasets
+    from apf.dataset import ShardedDataset
+    from apf.training import chunk_counts_by_start_offset
+    import flyllm.prepare as fp
+    monkeypatch.setattr(fp, '_MEMMAP_MIN_BYTES', 0)
+    for name, vid in (('train_a', 0), ('train_b', 1), ('val', 5)):
+        _write_shard(tmp_path / f'{name}.npz', vid, seed=vid)
+    try:
+        kw = dict(dataset_cache_dir=str(tmp_path / 'cache'), dataset_cache_format='memmap',
+                  train_shards=['train_a.npz', 'train_b.npz'])
+        cfg = _h05_config(tmp_path, **kw)
+        r = init_datasets(cfg, res={'config': cfg})
+        ds = r['train_dataset']
+        assert isinstance(ds, ShardedDataset) and len(ds.parts) == 2
+        a, b = ds.parts
+        assert len(ds) == len(a) + len(b)
+        _same_items(_items(ds), _items(a) + _items(b))
+        za = a.inputs['sensory'].operations[-1]
+        zb = b.inputs['sensory'].operations[-1]
+        assert np.array_equal(getattr(za, 'mu', None), getattr(zb, 'mu', None))     # b z-scored with a's statistics
+        offsets = chunk_counts_by_start_offset(ds)
+        for off in (0, 5):
+            ds.recompute_chunk_indices(start_offset=off)
+            assert len(ds) == offsets[off]
+        cfg2 = _h05_config(tmp_path, train_sessions=['User/s1'], **kw)
+        only_b = init_datasets(cfg2, res={'config': cfg2})['train_dataset']
+        assert len(only_b) == len(b) and len(only_b) > 0
+    finally:
+        mc.apply_config({})

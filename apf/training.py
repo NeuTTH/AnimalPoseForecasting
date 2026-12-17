@@ -101,6 +101,8 @@ def chunk_counts_by_start_offset(dataset) -> np.ndarray:
     Returns:
         counts: (context_length,) int array, counts[start_offset] the number of chunks.
     """
+    if hasattr(type(dataset), 'chunk_counts_by_start_offset'):        # e.g. apf.dataset.ShardedDataset
+        return dataset.chunk_counts_by_start_offset()
     chunk_length = dataset.context_length
     counts = np.zeros(chunk_length, dtype=int)
     for session in dataset.sessions:

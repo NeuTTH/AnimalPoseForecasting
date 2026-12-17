@@ -132,7 +132,9 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
         if config['contextl'] > 64:
             debug_params['tsplot'] = np.round(np.linspace(0, 64, 5)).astype(int)
             debug_params['traj_nsamplesplot'] = 1
-        hdebug = {
+        # labmouse: a memory-mapped dataset cache keeps no intermediates (dataset_cache_format 'memmap'): no debug plots
+        with_debug = res.get('train_data') is not None and res.get('val_data') is not None
+        hdebug = None if not with_debug else {
             'train': initialize_debug_plots(train_dataset, train_dataloader, res['train_data'], name='Train',
                                             **debug_params),
             'val': initialize_debug_plots(val_dataset, val_dataloader, res['val_data'], name='Val', **debug_params),
@@ -142,7 +144,7 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
 
     # train() calls the hooks on rank 0 only
     def end_iter_hook(model=None, step=None, example=None, predfn=None, **kwargs):
-        if step % config['niterplot'] != 0:
+        if step % config['niterplot'] != 0 or hdebug is None:
             return
         # labmouse: a decoder trained on the ground truth (decoder_type 'flattened') samples only the last frame when
         # predicting, but the debug pose plots need a prediction per frame (a04 crashed here at step 0)

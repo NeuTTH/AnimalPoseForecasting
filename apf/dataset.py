@@ -1779,3 +1779,85 @@ class DataLoader(torch.utils.data.DataLoader):
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, collate_fn=collate_nested_dicts)
+
+
+class ShardedDataset(torch.utils.data.Dataset):
+    """ Several Datasets built with the same operations (labmouse scaling study: one per octant of the training
+    sessions), as one, optionally restricted to some sessions.
+
+    Items are the parts' chunks, in part order; sessions = {part index: set of videoidx} keeps only chunks whose
+    first frame is in one of those sessions (the parts need frame_videoidx, set by experiments.mouse.make_dataset;
+    flip-augmented copies map to their original session). Attributes the model and training read (d_input,
+    get_input_shapes, discretize, ...) come from the first part, after checking that every part agrees.
+    """
+
+    _SHARED = ('d_input', 'd_output', 'd_output_continuous', 'd_output_discrete', 'discretize', 'discretize_nbins',
+               'flatten', 'context_length', 'label_bin_indices')
+
+    def __init__(self, parts: list, sessions: dict | None = None):
+        assert len(parts) > 0, 'ShardedDataset needs at least one part'
+        self.parts = list(parts)
+        self.session_filter = sessions
+        p0 = self.parts[0]
+        for i, p in enumerate(self.parts[1:], 1):
+            for name in self._SHARED:
+                a, b = getattr(p0, name, None), getattr(p, name, None)
+                same = (a == b) if not isinstance(a, (list, np.ndarray)) else \
+                    (len(a) == len(b) and all(np.array_equal(x, y) for x, y in zip(a, b)))
+                assert same, f'part {i} differs from part 0 in {name}'
+            assert p0.get_input_shapes() == p.get_input_shapes(), f'part {i} has other inputs than part 0'
+        self._build_index()
+
+    def _keep(self, k: int, chunk_indices: np.ndarray) -> np.ndarray:
+        if self.session_filter is None:
+            return np.arange(len(chunk_indices))
+        allowed = self.session_filter.get(k, set())
+        vid = self.parts[k].frame_videoidx
+        assert vid is not None, f'part {k} has no frame_videoidx; build it with this code'
+        return np.flatnonzero(np.isin(vid[chunk_indices[:, 0]], list(allowed)))
+
+    def _build_index(self):
+        self.index = [(k, self._keep(k, p.chunk_indices)) for k, p in enumerate(self.parts)]
+        self.offsets = np.cumsum([0] + [len(ix) for _, ix in self.index])
+
+    def __len__(self) -> int:
+        return int(self.offsets[-1])
+
+    def __getitem__(self, idx: int):
+        k = int(np.searchsorted(self.offsets, idx, side='right') - 1)
+        return self.parts[k][int(self.index[k][1][idx - self.offsets[k]])]
+
+    def recompute_chunk_indices(self, start_offset: int | None = None):
+        if start_offset is None:
+            start_offset = np.random.randint(self.parts[0].context_length)
+        for p in self.parts:
+            p.recompute_chunk_indices(start_offset=start_offset)
+        self._build_index()
+
+    def chunk_counts_by_start_offset(self) -> np.ndarray:
+        """ As apf.training.chunk_counts_by_start_offset, summed over the parts' kept sessions. """
+        from apf.training import chunk_counts_by_start_offset
+        total = None
+        for k, p in enumerate(self.parts):
+            sessions = p.sessions
+            if self.session_filter is not None:
+                allowed = self.session_filter.get(k, set())
+                sessions = [s for s in sessions if p.frame_videoidx[s.start_frame] in allowed]
+            view = type('PartView', (), {'sessions': sessions, 'context_length': p.context_length,
+                                         'useoutputmask': p.useoutputmask})()
+            c = chunk_counts_by_start_offset(view)
+            total = c if total is None else total + c
+        return total
+
+    @property
+    def chunk_indices(self) -> np.ndarray:
+        return np.concatenate([p.chunk_indices[ix] for (_, ix), p in zip(self.index, self.parts)])
+
+    def get_input_shapes(self):
+        return self.parts[0].get_input_shapes()
+
+    def __getattr__(self, name):
+        # everything else (get_params, item_to_data, inputs, labels, ...) from the first part
+        if name in ('parts', 'index', 'offsets', 'session_filter') or name.startswith('__'):
+            raise AttributeError(name)
+        return getattr(self.parts[0], name)

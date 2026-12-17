@@ -6,6 +6,8 @@ import datetime
 import os
 from matplotlib import animation
 import pickle
+from collections import OrderedDict
+import shutil
 import copy
 import hashlib
 import json
@@ -313,7 +315,7 @@ DATASET_CONFIG_KEYS = [
     'bin_edges_absolute', 'categories', 'output_categories', 'augment_flip', 'wall_touch',
     'keypoints_exclude', 'vision_fov_deg', 'vision_heading', 'pose_label', 'context_sex', 'rearing',
     'pose_repr', 'keypoints_extra', 'anatomical_heading', 'anatomical_dims', 'social_inputs', 'snout_range_cm',
-    'odor_length_cm', 'partner_vision_parts',
+    'odor_length_cm', 'partner_vision_parts', 'dataset_cache_format',
 ]
 
 def _json_default(x):
@@ -379,6 +381,60 @@ def _same_value(a, b):
     except Exception:
         return False
 
+class _ArrayFile:
+    """ A placeholder for an array saved next to a memory-mapped dataset cache (dataset_cache_format 'memmap'). """
+
+    def __init__(self, path):
+        self.path = path
+
+
+# arrays smaller than this stay in the pickle
+_MEMMAP_MIN_BYTES = 1 << 20
+
+
+def _externalize(obj, prefix, out_dir, written):
+    """ Returns obj with every numpy array of at least _MEMMAP_MIN_BYTES saved to out_dir as .npy and replaced by an
+    _ArrayFile; recurses into dicts, lists, tuples and Data (array field). Records the files in written. """
+    from apf.dataset import Data
+    if isinstance(obj, np.ndarray) and obj.nbytes >= _MEMMAP_MIN_BYTES:
+        name = f'{prefix}.npy'
+        np.save(os.path.join(out_dir, name), np.ascontiguousarray(obj))
+        written.append(name)
+        return _ArrayFile(name)
+    if isinstance(obj, Data):
+        return obj._replace(array=_externalize(obj.array, prefix + '__array', out_dir, written))
+    if isinstance(obj, dict):
+        return obj.__class__((k, _externalize(v, f'{prefix}__{k}', out_dir, written)) for k, v in obj.items()) \
+            if not isinstance(obj, OrderedDict) else OrderedDict((k, _externalize(v, f'{prefix}__{k}', out_dir, written))
+                                                                 for k, v in obj.items())
+    return obj
+
+
+def _internalize(obj, base_dir):
+    """ The inverse of _externalize, opening the arrays memory-mapped (read-only). """
+    from apf.dataset import Data
+    if isinstance(obj, _ArrayFile):
+        return np.load(os.path.join(base_dir, obj.path), mmap_mode='r')
+    if isinstance(obj, Data):
+        return obj._replace(array=_internalize(obj.array, base_dir))
+    if isinstance(obj, dict):
+        return obj.__class__((k, _internalize(v, base_dir)) for k, v in obj.items())
+    return obj
+
+
+_DATASET_ARRAY_ATTRS = ('inputs', 'labels', 'metadata', 'isstart', 'useoutputmask', 'frame_videoidx')
+
+
+def _memmap_split(res, key, arrays_dir):
+    """ A shallow copy of the dataset res[key] whose large arrays are files in arrays_dir. """
+    ds = copy.copy(res[key])
+    written = []
+    for attr in _DATASET_ARRAY_ATTRS:
+        if hasattr(ds, attr) and getattr(ds, attr) is not None:
+            setattr(ds, attr, _externalize(getattr(ds, attr), f'{key}__{attr}', arrays_dir, written))
+    return ds, written
+
+
 def save_dataset_cache(cache_file_path, key, config_before, config, res):
     """
     Saves the datasets init_datasets built to the file at cache_file_path, along with the config entries
@@ -388,13 +444,31 @@ def save_dataset_cache(cache_file_path, key, config_before, config, res):
     Python's random module is not seeded by init_state, so its state is left alone.
     Also writes the cache key to a .json file next to it, for reference.
     """
+    memmap = config.get('dataset_cache_format', 'pickle') == 'memmap'
+    keep_intermediates = not memmap or config.get('dataset_cache_intermediates', False)
     keys = ['dataset_params']
     if res.get('train_dataset') is not None:
-        keys += ['train_dataset', 'train_data']
+        keys += ['train_dataset'] + (['train_data'] if keep_intermediates else [])
     if res.get('val_dataset') is not None:
-        keys += ['val_dataset', 'val_data']
+        keys += ['val_dataset'] + (['val_data'] if keep_intermediates else [])
+    saved = {k: res[k] for k in keys}
+    if memmap:
+        # labmouse: the datasets' large arrays as .npy files next to the cache, opened memory-mapped on loading, so a
+        # dataset larger than RAM can train (scaling study, docs/SCALING_PIPELINE.md step 3)
+        arrays_dir = os.path.splitext(cache_file_path)[0] + '_arrays'
+        tmp_dir = f'{arrays_dir}.{os.getpid()}.tmp'
+        os.makedirs(tmp_dir, exist_ok=True)
+        files = []
+        for k in ('train_dataset', 'val_dataset'):
+            if k in saved:
+                saved[k], w = _memmap_split(res, k, tmp_dir)
+                files += w
+        if os.path.exists(arrays_dir):
+            shutil.rmtree(arrays_dir)
+        os.replace(tmp_dir, arrays_dir)
+        saved['_memmap_arrays'] = {'dir': os.path.basename(arrays_dir), 'files': files}
     cache = {
-        'res': {k: res[k] for k in keys},
+        'res': saved,
         'config_changes': {k: v for k, v in config.items()
                            if k not in config_before or not _same_value(v, config_before[k])},
         'rng_state': {'numpy': np.random.get_state(), 'torch': torch.get_rng_state()},
@@ -419,6 +493,15 @@ def load_dataset_cache_bang_bang(config, res, cache_file_path):
     LOG.info(f'Loading datasets from cache file {cache_file_path}...')
     with open(cache_file_path, 'rb') as f:
         cache = pickle.load(f)
+    mm = cache['res'].pop('_memmap_arrays', None)
+    if mm is not None:
+        base = os.path.join(os.path.dirname(cache_file_path), mm['dir'])
+        for k in ('train_dataset', 'val_dataset'):
+            if k in cache['res']:
+                ds = cache['res'][k]
+                for attr in _DATASET_ARRAY_ATTRS:
+                    if hasattr(ds, attr) and getattr(ds, attr) is not None:
+                        setattr(ds, attr, _internalize(getattr(ds, attr), base))
     res.update(cache['res'])
     config.update(cache['config_changes'])
     res['config']['dataset_params'] = res['dataset_params']
@@ -509,17 +592,10 @@ def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idc
     res['nval_batches'] = None
 
     cache_dir_path_maybe: str | None = dataset_cache_dir_path_maybe(config)
-    if cache_dir_path_maybe is None:
-        build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
+    if config.get('train_shards'):
+        _init_sharded_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
     else:
-        cache_dir_path: str = cache_dir_path_maybe
-        cachekey = dataset_cache_key(config, needtraindata, needvaldata, debug_uselessdata)
-        cache_file_path = dataset_cache_file_path(cache_dir_path, cachekey)
-        if os.path.exists(cache_file_path):
-            load_dataset_cache_bang_bang(config, res, cache_file_path)
-        else:
-            generate_and_save_dataset_cache_bang_bang(config, res, cache_file_path, cachekey, needtraindata,
-                                                      needvaldata, debug_uselessdata)
+        _cached_or_built_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
 
     if needtraindata:
         # create dataloader
@@ -535,6 +611,77 @@ def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idc
                                            pin_memory=True, **_dataloader_worker_args(config))
         res['nval_batches'] = len(res['val_dataloader'])
     return res
+
+
+def _cached_or_built_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata):
+    """ init_datasets' cache logic for one configuration (loads the cache if it exists, else builds and saves it). """
+    cache_dir_path_maybe = dataset_cache_dir_path_maybe(config)
+    if cache_dir_path_maybe is None:
+        build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
+        return
+    cachekey = dataset_cache_key(config, needtraindata, needvaldata, debug_uselessdata)
+    cache_file_path = dataset_cache_file_path(cache_dir_path_maybe, cachekey)
+    if not os.path.exists(cache_file_path):
+        generate_and_save_dataset_cache_bang_bang(config, res, cache_file_path, cachekey, needtraindata, needvaldata,
+                                                  debug_uselessdata)
+        if config.get('dataset_cache_format', 'pickle') != 'memmap':
+            return
+        # drop the in-memory build and reopen it memory-mapped, so building several shards in one process does not
+        # keep them all in RAM
+        for k in ('train_dataset', 'val_dataset', 'train_data', 'val_data'):
+            res.pop(k, None)
+        import gc
+        gc.collect()
+    load_dataset_cache_bang_bang(config, res, cache_file_path)
+
+
+def train_shard_sessions(config) -> dict | None:
+    """ config['train_sessions'] (a file of 'User/session' lines, or a list) as {shard index: set of videoidx}, from
+    each shard's <stem>_sessions.csv (vfport); None for all sessions. """
+    want = config.get('train_sessions')
+    if not want:
+        return None
+    if isinstance(want, str):
+        with open(want) as f:
+            want = [line.strip() for line in f if line.strip()]
+    want = set(want)
+    import pandas as pd
+    out = {}
+    for k, shard in enumerate(config['train_shards']):
+        stem = os.path.splitext(os.path.join(config['datadir'], shard))[0]
+        sess = pd.read_csv(f'{stem}_sessions.csv', dtype={'request': str})
+        out[k] = {int(v) for v, r in zip(sess['videoidx'], sess['request']) if r in want}
+    return out
+
+
+def _init_sharded_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata):
+    """ labmouse (scaling study): config['train_shards'], training files relative to datadir. The first shard is built
+    (or loaded) with val, fitting the operations (z-scoring, bins); the others are built with its dataset_params.
+    The training dataset is an apf.dataset.ShardedDataset of them, restricted to config['train_sessions'] if set.
+    Every shard has its own cache entry (the cache key includes intrainfile and dataset_params). """
+    from apf.dataset import ShardedDataset
+    shards = list(config['train_shards'])
+    first = dict(config, intrainfilestr=shards[0], intrainfile=os.path.join(config['datadir'], shards[0]))
+    first_res = {'config': first}
+    _cached_or_built_bang_bang(first, first_res, True, needvaldata, debug_uselessdata)
+    params = first_res['dataset_params']
+    parts = [first_res['train_dataset']]
+    if needtraindata:
+        for shard in shards[1:]:
+            cfg = dict(config, intrainfilestr=shard, intrainfile=os.path.join(config['datadir'], shard),
+                       dataset_params=params)
+            r = {'config': cfg}
+            _cached_or_built_bang_bang(cfg, r, True, False, debug_uselessdata)
+            parts.append(r['train_dataset'])
+    for k, v in first.items():                        # config changes the first build made (e.g. dataset_params)
+        if k not in ('intrainfilestr', 'intrainfile'):
+            config[k] = v
+    res['dataset_params'] = params
+    config['dataset_params'] = params
+    res['train_dataset'] = ShardedDataset(parts, train_shard_sessions(config)) if needtraindata else None
+    res['val_dataset'] = first_res.get('val_dataset')
+    res['train_data'] = None
+    res['val_data'] = first_res.get('val_data')
 
 
 def init_model(config=None,somedataset=None,somedataloader=None,device=None,loadmodelfile=None,
