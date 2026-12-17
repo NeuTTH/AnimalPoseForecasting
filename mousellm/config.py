@@ -111,7 +111,20 @@ SENSORY_PARAMS = {
     # the view direction: 'body' (default; the tail base to neck axis, as upstream) or 'head' (the ears' midpoint to
     # the nose, where the eyes look); config 'vision_heading' (apply_config).
     'vision_heading': 'body',
+    # labmouse social inputs (config 'social_inputs', a list of SOCIAL_GROUPS names; default none), each its own
+    # input group, after the others (mousellm.features.compute_social): 'snout' (what the vibrissae feel around
+    # the nose: the partner's nose, head, nearest point of its body axis and tail base, within snout_range_cm),
+    # 'odor' (its face and anogenital region as odour sources with decay length odor_length_cm), 'partner_pose'
+    # (which way the visible partner faces); and config 'partner_vision_parts' (an extra vision of the partner's head
+    # end only, 'othermice_vision_head').  All in the view direction's frame, from the nose.
+    'social_inputs': [],
+    'snout_range_cm': 4.,
+    'odor_length_cm': BODY_LENGTH_CM,
+    'partner_vision_parts': False,
 }
+# the social input groups and their sizes: 'snout' 4 parts x (nearness, its x and y along / across the head),
+# 'odor' 2 sources x (concentration, its x and y), 'partner_pose' (heading relative x and y, facing me)
+SOCIAL_GROUPS = {'snout': 12, 'odor': 6, 'partner_pose': 3}
 # Vision, of the other mice and of the walls, reaches across the arena diagonal, and touch one body length.
 SENSORY_PARAMS['othermice_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['othermice_vision_exp'])
 SENSORY_PARAMS['wall_vision_mult'] = 1. / ((np.sqrt(2.) * VISION_ARENA_SIZE_CM) ** SENSORY_PARAMS['wall_vision_exp'])
@@ -226,7 +239,9 @@ def apply_config(config: dict) -> None:
     keypoints modeled), 'vision_fov_deg' (default 360), 'vision_heading' (default 'body') and 'rearing' (default
     False: no height features), 'keypoints_extra' (default []: the 12 MABe22 keypoints), 'pose_repr' (default
     'keypoints'), 'anatomical_heading' (default 'pelvis': the movement's frame for the anatomical pose) and
-    'anatomical_dims' (default '3d'; '2d': the heights are zeroed, only in-plane angles and lengths are features).  read_config calls it;
+    'anatomical_dims' (default '3d'; '2d': the heights are zeroed, only in-plane angles and lengths are features), 'social_inputs'
+    (default []), 'snout_range_cm' (default 4), 'odor_length_cm' (default BODY_LENGTH_CM) and 'partner_vision_parts'
+    (default False).  read_config calls it;
     code that builds datasets from a config it did not read with read_config (e.g. one stored in a model file)
     must call it too.  Missing keys reset to the defaults, so configs can be applied one after another. """
     SENSORY_PARAMS['wall_touch'] = bool(config.get('wall_touch', False))
@@ -236,6 +251,13 @@ def apply_config(config: dict) -> None:
     heading = config.get('vision_heading', 'body') or 'body'
     assert heading in ('body', 'head'), f"vision_heading {heading} must be 'body' or 'head'"
     SENSORY_PARAMS['vision_heading'] = heading
+    social = list(config.get('social_inputs') or [])
+    for g in social:
+        assert g in SOCIAL_GROUPS, f'social_inputs: {g} is not one of {list(SOCIAL_GROUPS)}'
+    SENSORY_PARAMS['social_inputs'] = [g for g in SOCIAL_GROUPS if g in social]      # a fixed order
+    SENSORY_PARAMS['snout_range_cm'] = float(config.get('snout_range_cm', 4.) or 4.)
+    SENSORY_PARAMS['odor_length_cm'] = float(config.get('odor_length_cm', BODY_LENGTH_CM) or BODY_LENGTH_CM)
+    SENSORY_PARAMS['partner_vision_parts'] = bool(config.get('partner_vision_parts', False))
     _set_pose_params(config)
     set_keypoints(config.get('keypoints_exclude') or (), config.get('keypoints_extra') or ())
 

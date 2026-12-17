@@ -205,6 +205,122 @@ def compute_wall_touch(X: np.ndarray, arena_bounds: np.ndarray) -> np.ndarray:
     return np.clip(1. - d / BODY_LENGTH_CM, 0., 2.).T
 
 
+def _head_end(X: np.ndarray) -> np.ndarray:
+    """(..., 2, n_keypoints) -> (..., 2): the head point, between the ears, or the Head node (D-47 (b))."""
+    if 'left_ear' in C.keypointnames:
+        return X[..., [C.keypointnames.index('left_ear'), C.keypointnames.index('right_ear')]].mean(axis=-1)
+    return X[..., C.keypointnames.index('head')]
+
+
+def _kp(X: np.ndarray, name: str) -> np.ndarray:
+    return X[..., C.keypointnames.index(name)]
+
+
+def nearest_on_polyline(p: np.ndarray, nodes: np.ndarray) -> np.ndarray:
+    """The nearest point to p (n, 2) on the polyline through nodes (n, 2, k), (n, 2)."""
+    best, bestd = None, None
+    for j in range(nodes.shape[-1] - 1):
+        a, b = nodes[..., j], nodes[..., j + 1]
+        ab = b - a
+        with np.errstate(invalid='ignore', divide='ignore'):
+            t = np.clip(((p - a) * ab).sum(-1) / (ab * ab).sum(-1), 0., 1.)
+        t = np.where(np.isfinite(t), t, 0.)
+        q = a + t[:, None] * ab
+        d = np.linalg.norm(q - p, axis=-1)
+        if best is None:
+            best, bestd = q, d
+        else:
+            closer = d < bestd
+            best = np.where(closer[:, None], q, best)
+            bestd = np.where(closer, d, bestd)
+    return best
+
+
+def _in_view_frame(v: np.ndarray, theta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """v (n, 2) world vectors -> their length and their unit (x, y) in the view frame (x ahead, y to the left)."""
+    d = np.linalg.norm(v, axis=-1)
+    a = np.arctan2(v[:, 1], v[:, 0]) - theta
+    return d, np.stack([np.cos(a), np.sin(a)])
+
+
+def compute_snout(nose: np.ndarray, theta: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """What the vibrissae around the nose feel of the partner: for its nose, its head (between the ears, or the Head
+    node), the nearest point of its body axis (neck - Trunk - tail base) and its tail base (the anogenital region),
+    g = max(0, 1 - d / snout_range_cm) and g times the unit direction from the nose in the view frame (x ahead,
+    y to the left).  0 beyond the range and for an untracked partner.
+
+    Args:
+        nose: (n, 2) the mouse's nose.  theta: (n,) its view direction.  other: (n, 2, n_keypoints) the partner.
+
+    Returns:
+        (12, n): per part (nose, head, body, rear): g, g * x, g * y.
+    """
+    axis = other[..., [C.keypointnames.index(k) for k in ('neck', 'center', 'tail_base')]]
+    parts = [_kp(other, 'nose'), _head_end(other), nearest_on_polyline(nose, axis), _kp(other, 'tail_base')]
+    out = []
+    for q in parts:
+        d, u = _in_view_frame(q - nose, theta)
+        g = np.clip(1. - d / SENSORY_PARAMS['snout_range_cm'], 0., 1.)
+        g = np.where(np.isfinite(g), g, 0.)
+        out += [g, g * np.nan_to_num(u[0]), g * np.nan_to_num(u[1])]
+    return np.stack(out)
+
+
+def compute_odor(nose: np.ndarray, theta: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """The partner's face (nose) and anogenital region (tail base) as odour sources sampled at the nose:
+    concentration c = exp(-d / odor_length_cm) and c times the unit direction to the source in the view frame (the
+    direction a sniffing mouse gets from comparing its nostrils and successive sniffs).  0 for an untracked partner.
+
+    Returns:
+        (6, n): per source (face, rear): c, c * x, c * y.
+    """
+    out = []
+    for q in (_kp(other, 'nose'), _kp(other, 'tail_base')):
+        d, u = _in_view_frame(q - nose, theta)
+        c = np.exp(-d / SENSORY_PARAMS['odor_length_cm'])
+        c = np.where(np.isfinite(c), c, 0.)
+        out += [c, c * np.nan_to_num(u[0]), c * np.nan_to_num(u[1])]
+    return np.stack(out)
+
+
+def compute_partner_pose(head: np.ndarray, theta: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """Which way the partner faces, as far as it is seen: v times its heading (tail base -> neck) relative to the
+    view direction, (cos, sin), and v times how directly its head points at this mouse's head (cos of the angle
+    between its head axis and the direction from its nose to this head; 1 looking straight at it).  v is the
+    partner's vision value (1 - min(1, mult * d ** exp), d the distance from the head to its nearest vision
+    keypoint), and 0 when the direction to its Trunk is outside the field of view, or it is untracked.
+
+    Returns:
+        (3, n)
+    """
+    vis_kp = other[..., C.kpvision_other]
+    dmin = np.nanmin(np.linalg.norm(vis_kp - head[..., None], axis=1), axis=-1) if np.isfinite(vis_kp).any() \
+        else np.full(len(head), np.nan)
+    v = 1. - np.minimum(1., SENSORY_PARAMS['othermice_vision_mult'] * dmin ** SENSORY_PARAMS['othermice_vision_exp'])
+    _, uc = _in_view_frame(_kp(other, 'center') - head, theta)
+    bearing = np.degrees(np.abs(np.arctan2(uc[1], uc[0])))
+    v = np.where(np.isfinite(v) & (bearing <= SENSORY_PARAMS['vision_fov_deg'] / 2.), v, 0.)
+    _, uh = _in_view_frame(_kp(other, 'neck') - _kp(other, 'tail_base'), theta)
+    ohead = _kp(other, 'nose') - _head_end(other)
+    tome = head - _kp(other, 'nose')
+    with np.errstate(invalid='ignore', divide='ignore'):
+        facing = (ohead * tome).sum(-1) / (np.linalg.norm(ohead, axis=-1) * np.linalg.norm(tome, axis=-1))
+    return np.stack([v * np.nan_to_num(uh[0]), v * np.nan_to_num(uh[1]), v * np.nan_to_num(facing)])
+
+
+SOCIAL_FUNCTIONS = {'snout': compute_snout, 'odor': compute_odor, 'partner_pose': compute_partner_pose}
+
+
+def nearest_other(main: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """main (n, 2, k), other (n, 2, k, n_other) -> the other mouse whose Trunk is nearest, (n, 2, k)."""
+    if other.shape[-1] == 1:
+        return other[..., 0]
+    c = C.keypointnames.index('center')
+    d = np.linalg.norm(other[:, :, c] - main[:, :, c, None], axis=1)              # (n, n_other)
+    i = np.argmin(np.where(np.isfinite(d), d, np.inf), axis=-1)
+    return np.take_along_axis(other, i[:, None, None, None], axis=-1)[..., 0]
+
+
 def get_sensory_feature_idx() -> dict[str, list[int]]:
     """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns.  The two visions
     have one feature per direction bin inside the field of view (mousellm.config.vision_bins). """
@@ -212,9 +328,17 @@ def get_sensory_feature_idx() -> dict[str, list[int]]:
     n_touch = len(C.kptouch) * len(C.kptouch_other)
     idx = {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
            'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
+    n = 2 * n_vision + n_touch
     if SENSORY_PARAMS.get('wall_touch'):
-        n = 2 * n_vision + n_touch
         idx['wall_touch'] = [n, n + len(C.keypointnames)]
+        n += len(C.keypointnames)
+    # labmouse social inputs, each its own group (and so its own embedding), after the others
+    if SENSORY_PARAMS.get('partner_vision_parts'):
+        idx['othermice_vision_head'] = [n, n + n_vision]
+        n += n_vision
+    for g in SENSORY_PARAMS.get('social_inputs') or []:
+        idx[g] = [n, n + C.SOCIAL_GROUPS[g]]
+        n += C.SOCIAL_GROUPS[g]
     return idx
 
 
@@ -286,6 +410,18 @@ def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
         if 'wall_touch' in idx:
             wt = idx['wall_touch']
             sensory[framescurr, wt[0]:wt[1]] = compute_wall_touch(main, arena_bounds[framescurr]).T
+        if 'othermice_vision_head' in idx:
+            vh = idx['othermice_vision_head']
+            ends = [C.keypointnames.index(k) for k in
+                    (['nose', 'left_ear', 'right_ear'] if 'left_ear' in C.keypointnames else ['nose', 'head'])]
+            sensory[framescurr, vh[0]:vh[1]] = compute_othermice_vision(head, facing, other[:, :, ends])[bins].T
+        social = SENSORY_PARAMS.get('social_inputs') or []
+        if social:
+            partner = nearest_other(main, other)
+            nose = main[..., C.keypointnames.index('nose')]
+            for g in social:
+                origin = head if g == 'partner_pose' else nose
+                sensory[framescurr, idx[g][0]:idx[g][1]] = SOCIAL_FUNCTIONS[g](origin, facing, partner).T
 
     # in chunks of frames, since the intermediate arrays take a few kB per frame; chunks write disjoint rows
     starts = range(0, len(frames), SENSORY_CHUNK_N_FRAMES)

@@ -879,3 +879,114 @@ def test_anatomical_2d_keeps_only_in_plane_features():
         assert np.allclose(op.invert(pose[:, 3], ids=[1, 2]), kp[:, 3], atol=1e-6)
     finally:
         mc.apply_config({})
+
+
+def test_social_inputs_are_off_by_default_and_appended_as_their_own_groups():
+    """ config 'social_inputs' and 'partner_vision_parts' add input groups after the others, each its own group (so
+    its own embedding); off by default, which keeps the sensory layout. """
+    import mousellm.config as mc
+    try:
+        mc.apply_config({'wall_touch': True})
+        base = get_sensory_feature_idx()
+        n = max(v[1] for v in base.values())
+        mc.apply_config({'wall_touch': True, 'social_inputs': ['partner_pose', 'snout', 'odor'],
+                         'partner_vision_parts': True})
+        idx = get_sensory_feature_idx()
+        for k, v in base.items():
+            assert idx[k] == v
+        nv = len(mc.vision_bins())
+        assert idx['othermice_vision_head'] == [n, n + nv]
+        assert idx['snout'] == [n + nv, n + nv + 12]                  # a fixed order: snout, odor, partner_pose
+        assert idx['odor'] == [n + nv + 12, n + nv + 18]
+        assert idx['partner_pose'] == [n + nv + 18, n + nv + 21]
+        with pytest.raises(AssertionError):
+            mc.apply_config({'social_inputs': ['smell']})
+    finally:
+        mc.apply_config({})
+
+
+def test_snout_and_odor_give_nearness_and_direction_in_the_view_frame():
+    """ A partner whose tail base is 2 cm straight ahead of the nose: the snout's rear part is g = 1 - 2 / 4 ahead
+    (x = g, y = 0); turned so that it is to the left, y = g.  Odour from the rear is exp(-d / length) in the same
+    direction; an untracked partner is felt as nothing. """
+    import mousellm.config as mc
+    from mousellm.features import compute_snout, compute_odor
+    me = straight_mouse(0., 0., 0.)                                   # facing +x
+    nose = me[:, keypointnames.index('nose')]
+    # a partner facing away along +x, its tail base 2 cm ahead of my nose
+    other = straight_mouse(0., 0., 0.)
+    other = other - other[:, [keypointnames.index('tail_base')]] + (nose + [2., 0.])[:, None]
+    try:
+        mc.apply_config({})
+        s = compute_snout(nose[None], np.zeros(1), other[None])[:, 0]
+        assert np.allclose(s[9:12], [.5, .5, 0.], atol=1e-6)          # rear: g, g x, g y
+        assert s[0] == 0                                              # its nose is 8 cm away: beyond the snout
+        s_left = compute_snout(nose[None], np.array([-np.pi / 2]), other[None])[:, 0]   # looking along -y
+        assert np.allclose(s_left[9:12], [.5, 0., .5], atol=1e-6)
+        o = compute_odor(nose[None], np.zeros(1), other[None])[:, 0]
+        c = np.exp(-2. / mc.BODY_LENGTH_CM)
+        assert np.allclose(o[3:6], [c, c, 0.], atol=1e-6)
+        assert np.allclose(compute_snout(nose[None], np.zeros(1), np.full((1, 2, N_KEYPOINTS), np.nan)), 0.)
+        assert np.allclose(compute_odor(nose[None], np.zeros(1), np.full((1, 2, N_KEYPOINTS), np.nan)), 0.)
+    finally:
+        mc.apply_config({})
+
+
+def test_snout_body_part_is_the_nearest_point_of_the_partners_body_axis():
+    """ The 'body' part is the nearest point on the neck - Trunk - tail base polyline, not a keypoint: a nose 1 cm
+    beside the middle of the partner's flank feels it at 1 cm, straight to the side. """
+    import mousellm.config as mc
+    from mousellm.features import compute_snout
+    other = straight_mouse(0., 0., 0.)                               # along x, Trunk at the origin
+    mid = (other[:, keypointnames.index('neck')] + other[:, keypointnames.index('center')]) / 2
+    nose = mid + [0., 1.]                                            # 1 cm to its left, looking along -x
+    try:
+        mc.apply_config({})
+        s = compute_snout(nose[None], np.array([np.pi]), other[None])[:, 0]
+        g = 1. - 1. / 4.
+        assert np.allclose(s[6:9], [g, 0., g], atol=1e-6)            # straight to the left of a mouse facing -x
+    finally:
+        mc.apply_config({})
+
+
+def test_partner_pose_sees_a_partner_facing_this_mouse_and_nothing_behind():
+    """ A partner ahead facing back toward this mouse: its heading relative to the view direction is pi (x = -v,
+    y = 0) and it faces this mouse (facing = v); behind, outside a 300-degree field of view, all 0. """
+    import mousellm.config as mc
+    from mousellm.features import compute_partner_pose
+    me = straight_mouse(0., 0., 0.)
+    head = me[:, kphead].mean(-1)
+    ahead = straight_mouse(10., 0., np.pi)
+    behind = straight_mouse(-12., 0., 0.)
+    try:
+        mc.apply_config({'vision_fov_deg': 300})
+        p = compute_partner_pose(head[None], np.zeros(1), ahead[None])[:, 0]
+        assert p[0] < -.3 and abs(p[1]) < 1e-6 and p[2] > .3 and np.isclose(-p[0], p[2], atol=1e-3)
+        assert np.allclose(compute_partner_pose(head[None], np.zeros(1), behind[None]), 0.)
+    finally:
+        mc.apply_config({})
+
+
+def test_compute_sensory_with_social_inputs_has_no_nan_where_there_is_data():
+    """ With every social input on, compute_sensory fills the new groups for every frame with data, and the old
+    groups are unchanged. """
+    import mousellm.config as mc
+    from mousellm.features import compute_sensory
+    rng = np.random.default_rng(5)
+    Xkp = np.stack([straight_mouse(0., 0., .3), straight_mouse(5., 2., 2.)])[:, None] + \
+        rng.normal(scale=.5, size=(2, 20, 2, N_KEYPOINTS))
+    bounds = np.tile([-20., 20., -20., 20.], (20, 1))
+    try:
+        mc.apply_config({'vision_fov_deg': 300, 'vision_heading': 'head'})
+        old = compute_sensory(Xkp, 0, bounds)
+        mc.apply_config({'vision_fov_deg': 300, 'vision_heading': 'head', 'partner_vision_parts': True,
+                         'social_inputs': ['snout', 'odor', 'partner_pose']})
+        new = compute_sensory(Xkp, 0, bounds)
+        assert new.shape[1] == old.shape[1] + 60 + 21 and not np.isnan(new).any()
+        assert np.allclose(new[:, :old.shape[1]], old)
+        vh = get_sensory_feature_idx()['othermice_vision_head']
+        h = new[:, vh[0]:vh[1]]
+        assert h.min() >= 0 and h.max() <= 1 and (h > 0).any()        # the head end (nose, ears) in view
+        assert ((h > 0).sum(1) <= (new[:, :60] > 0).sum(1) + 3).all()  # a part: about as narrow as the whole or less
+    finally:
+        mc.apply_config({})
