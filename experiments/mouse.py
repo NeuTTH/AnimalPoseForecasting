@@ -187,6 +187,8 @@ def load_data(
         if 'Z' not in data:
             raise ValueError(f"{filename} has no heights ('Z'); convert it with the project's vfport (D-44)")
         Z = data['Z'][:len(C.ALL_KEYPOINTNAMES)]
+        if C.POSE_PARAMS['repr'] == 'anatomical' and C.POSE_PARAMS.get('anatomical_dims', '3d') == '2d':
+            Z = np.where(np.isnan(Z), np.nan, 0.).astype(Z.dtype)       # flat: the angles without the third dimension
         if Z.shape[1] != data['X'].shape[2]:
             from apf.data import get_flip_idx
             assert 2 * Z.shape[1] == data['X'].shape[2], 'heights do not match the (flipped) keypoints'

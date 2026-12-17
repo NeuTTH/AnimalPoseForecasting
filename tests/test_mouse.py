@@ -853,3 +853,29 @@ def test_anatomical_body_heading_round_trips():
         assert np.allclose(op.invert(pose[:, 4], ids=[1, 2]), kp[:, 4], atol=1e-6)
     finally:
         mc.apply_config({})
+
+
+def test_anatomical_2d_keeps_only_in_plane_features():
+    """ anatomical_dims '2d' (diagnosis d02): with the heights zeroed, the pose is centre x, y, heading, lumbar bend,
+    head yaw and the two lengths, and flat keypoints round-trip exactly. """
+    import mousellm.config as mc
+    from mousellm.anatomy import AnatomicalPose
+    try:
+        mc.apply_config(_anat_cfg())
+        from mousellm import anatomy
+        _, pose3, off = _synthetic_mouse_3d(n=20, seed=7)
+        for nm in ('center_z', 'root_pitch', 'root_roll', 'lumbar_flex', 'lumbar_roll', 'cervical_flex'):
+            pose3[..., mc.posenames.index(nm)] = 0.                             # a flat, rigid mouse
+        off = off.copy()
+        off[:, 2] = 0.
+        kp = anatomy.rebuild(pose3, off)
+        assert np.allclose(kp[..., 2, :], 0)
+        mc.apply_config({**_anat_cfg(), 'anatomical_dims': '2d'})
+        assert mc.posenames == ['center_x', 'center_y', 'orientation', 'lumbar_bend', 'cervical_bend', 'len_thorax',
+                                'len_skull']
+        op = AnatomicalPose()
+        pose = op.apply(kp, ids=np.tile([[1, 2]], (kp.shape[1], 1)))
+        assert np.isfinite(pose).all()
+        assert np.allclose(op.invert(pose[:, 3], ids=[1, 2]), kp[:, 3], atol=1e-6)
+    finally:
+        mc.apply_config({})

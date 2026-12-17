@@ -199,13 +199,14 @@ def rebuild(pose: np.ndarray, offsets: np.ndarray) -> np.ndarray:
     names = offset_names()
     off = lambda n: offsets[..., names.index(n), :]
     zero = np.zeros_like(p['center_x'])
-    Rp = rot(p['orientation'] + np.pi / 2 + p.get('root_yaw', zero), p['root_roll'], p['root_pitch'])
-    Rt = Rp @ rot(p['lumbar_bend'], p['lumbar_roll'], p['lumbar_flex'])
+    g = lambda n: p.get(n, zero)                     # features absent from the pose (anatomical_dims '2d') are 0
+    Rp = rot(p['orientation'] + np.pi / 2 + g('root_yaw'), g('root_roll'), g('root_pitch'))
+    Rt = Rp @ rot(p['lumbar_bend'], g('lumbar_roll'), g('lumbar_flex'))
     if skull_mode() == 'head':
-        Rs = Rt @ head_rot(p['cervical_bend'], p['cervical_flex'])
+        Rs = Rt @ head_rot(p['cervical_bend'], g('cervical_flex'))
     else:
-        Rs = Rt @ rot(p['cervical_bend'], p.get('cervical_roll', zero), p['cervical_flex'])
-    c = np.stack([p['center_x'], p['center_y'], p['center_z']], axis=-1)
+        Rs = Rt @ rot(p['cervical_bend'], g('cervical_roll'), g('cervical_flex'))
+    c = np.stack([p['center_x'], p['center_y'], g('center_z')], axis=-1)
     kp = {'center': c}
     for n in ('tail_base', 'left_hindpaw', 'right_hindpaw'):
         kp[n] = c + _glob(Rp, off(n))
