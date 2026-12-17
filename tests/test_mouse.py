@@ -1105,3 +1105,29 @@ def test_train_shards_join_parts_built_with_the_first_shards_operations(tmp_path
         assert len(only_b) == len(b) and len(only_b) > 0
     finally:
         mc.apply_config({})
+
+
+def test_val_sessions_restricts_the_validation_chunks(tmp_path, monkeypatch):
+    """ val_sessions (scaling study; flyllm.batch_train.restrict_val_sessions): keeps the validation chunks of the
+    listed sessions; without it the dataset is unchanged; a list that keeps nothing is an error. """
+    import pytest
+    import mousellm.config as mc
+    import flyllm.prepare as fp
+    from flyllm.prepare import init_datasets
+    from flyllm.batch_train import restrict_val_sessions
+    monkeypatch.setattr(fp, '_MEMMAP_MIN_BYTES', 0)
+    for name, vid in (('train_a', 0), ('val', 5)):
+        _write_shard(tmp_path / f'{name}.npz', vid, seed=vid)
+    try:
+        kw = dict(dataset_cache_dir=str(tmp_path / 'cache'), dataset_cache_format='memmap',
+                  train_shards=['train_a.npz'])
+        cfg = _h05_config(tmp_path, **kw)
+        val = init_datasets(cfg, res={'config': cfg})['val_dataset']
+        assert restrict_val_sessions(cfg, val) is val
+        kept = restrict_val_sessions(dict(cfg, val_sessions=['User/s5']), val)
+        assert len(kept) == len(val) > 0
+        _same_items(_items(kept), _items(val))
+        with pytest.raises(ValueError):
+            restrict_val_sessions(dict(cfg, val_sessions=['User/s9']), val)
+    finally:
+        mc.apply_config({})

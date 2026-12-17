@@ -15,7 +15,8 @@ import torch
 
 import apf.distributed as distributed
 from apf.dataset import Session, compute_chunk_indices
-from apf.training import chunk_counts_by_start_offset, count_training_steps, steps_per_epoch
+from apf.training import (EarlyStopper, append_metrics, chunk_counts_by_start_offset, count_training_steps,
+                          steps_per_epoch)
 
 CHUNK_LENGTH = 16
 
@@ -102,6 +103,32 @@ def test_training_step_count():
     dataset.recompute_chunk_indices(0)
     assert count_training_steps(dataloader, 1) == first_epoch_steps
     assert count_training_steps(dataloader, 101) == first_epoch_steps + round(100 * np.mean(later_epoch_steps))
+
+
+
+def test_early_stopper_counts_validations_since_the_lowest_loss():
+    """ EarlyStopper (scaling study): stops at the patience-th validation in a row without a new lowest loss; a
+    new lowest loss resets the count; patience None or 0 never stops. """
+    s = EarlyStopper(2)
+    assert [s.update(v) for v in (3., 2., 2.5, 1.5, 1.6, 1.5)] == [False, False, False, False, False, True]
+    assert s.best == 1.5 and s.since_best == 2
+    for patience in (None, 0):
+        never = EarlyStopper(patience)
+        assert not any(never.update(v) for v in (1., 2., 3., 4., 5.))
+
+
+def test_append_metrics_writes_one_valid_json_line_per_call(tmp_path):
+    """ append_metrics: one JSON object per line; nan and inf become null; numpy numbers become plain numbers;
+    no path, no file. """
+    import json
+    path = tmp_path / 'metrics.jsonl'
+    append_metrics(str(path), {'epoch': np.int64(1), 'val_loss': float('nan'), 'lr': np.float32(5e-5)})
+    append_metrics(str(path), {'epoch': 2, 'val_loss': 0.5, 'best_val_loss': float('inf')})
+    append_metrics(None, {'epoch': 3})
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows[0] == {'epoch': 1, 'val_loss': None, 'lr': rows[0]['lr']} and abs(rows[0]['lr'] - 5e-5) < 1e-9
+    assert rows[1] == {'epoch': 2, 'val_loss': 0.5, 'best_val_loss': None}
+    assert len(rows) == 2
 
 
 if __name__ == '__main__':

@@ -205,6 +205,25 @@ def input_noise_from_config(config: dict, dataset) -> dict | list | None:
     return one(spec) if isinstance(spec, dict) else [one(s) for s in spec]
 
 
+def restrict_val_sessions(config: dict, val_dataset):
+    """ labmouse (scaling study): config['val_sessions'] (a file of 'User/session' lines, or a list), as
+    flyllm.prepare.train_shard_sessions reads train_sessions, keeps only the validation chunks whose first frame is
+    in one of those sessions (apf.dataset.ShardedDataset over the one validation dataset). Without val_sessions,
+    returns val_dataset unchanged. The dataset cache is not involved: val_sessions is not in its key. """
+    if not config.get('val_sessions'):
+        return val_dataset
+    from apf.dataset import ShardedDataset
+    from flyllm.prepare import train_shard_sessions
+    sessions = train_shard_sessions(dict(config, train_sessions=config['val_sessions'],
+                                         train_shards=[config['invalfilestr']]))
+    out = ShardedDataset([val_dataset], sessions)
+    LOG.info(f"Validation restricted to {len(sessions[0])} of the validation sessions (val_sessions): "
+             f"{len(out)} of {len(val_dataset)} chunks")
+    if len(out) == 0:
+        raise ValueError('val_sessions keeps no validation chunks')
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('configfile', help='config file name')
@@ -241,6 +260,7 @@ def main():
         raise RuntimeError('init_flyllm failed')
     # saved with the models, via model.config
     res['config']['code_version'] = version
+    res['val_dataset'] = restrict_val_sessions(res['config'], res['val_dataset'])
     gpu_count = args.gpus if args.gpus is not None else torch.cuda.device_count()
     LOG.info(f'Training on {gpu_count} GPU(s), with an effective batch size of '
              f'{gpu_count * res["config"]["batch_size"]}')

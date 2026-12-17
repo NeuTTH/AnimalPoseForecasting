@@ -183,6 +183,43 @@ def add_input_noise(x: torch.Tensor, start: int, stop: int, sigma: float, p: flo
     return x
 
 
+class EarlyStopper:
+    """ labmouse (scaling study): stops training after `patience` validations in a row without a new lowest
+    validation loss.  patience None or < 1 never stops.  Fed the same losses in every process (they are summed
+    over the processes), it decides the same in all of them. """
+
+    def __init__(self, patience: int | None):
+        self.patience = patience if patience and patience > 0 else None
+        self.best = math.inf
+        self.since_best = 0
+
+    def update(self, val_loss: float) -> bool:
+        """ Records a validation loss; returns True if training should stop. """
+        if val_loss < self.best:
+            self.best = val_loss
+            self.since_best = 0
+        else:
+            self.since_best += 1
+        return self.patience is not None and self.since_best >= self.patience
+
+
+def append_metrics(path: str | None, row: dict) -> None:
+    """ labmouse (scaling study): appends row as one JSON line to path (nothing if path is None). Non-finite
+    floats are written as null, so every line is valid JSON. """
+    if not path:
+        return
+    import json
+
+    def clean(v):
+        if isinstance(v, (float, np.floating)):
+            return float(v) if math.isfinite(v) else None
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        return v
+    with open(path, 'a') as f:
+        f.write(json.dumps({k: clean(v) for k, v in row.items()}) + '\n')
+
+
 def train(
         train_dataloader: DataLoader | None = None,
         val_dataloader: DataLoader | None = None,
@@ -206,6 +243,8 @@ def train(
         use_compile: bool = False,
         use_sdpa_math_kernel: bool = True,
         input_noise: dict | None = None,
+        early_stop_patience: int | None = None,
+        metrics_file: str | None = None,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
 
@@ -257,6 +296,15 @@ def train(
             restricts attention to PyTorch's unfused implementation. This was needed to avoid nans in
             training, but it is slower than the fused kernels PyTorch otherwise chooses, and stores the full
             attention matrix. Defaults to True.
+        early_stop_patience: labmouse (scaling study). If set, training stops after this many validations in a
+            row without a new lowest validation loss (EarlyStopper); the model of the epoch it stops at is saved,
+            and the best model as usual. The learning rate schedule is still laid out over num_train_epochs, so a
+            run that stops early has not decayed its learning rate to 0. Defaults to None, never stop early.
+        metrics_file: labmouse (scaling study). If set, rank 0 appends one JSON line per epoch to this file
+            (append_metrics): epoch, steps, agent_frames (training frames seen so far, summed over processes:
+            batch size times context length per step), lr, the training losses, the validation losses (null in
+            epochs without validation), best_val_loss, vals_since_best, saved (the checkpoint written, if any),
+            early_stop, elapsed_s. Defaults to None, no file.
 
     In a process started by apf.distributed.run_on_gpus, trains with DistributedDataParallel, together with the
     other processes: model must be on this process's GPU, and the dataloaders should sample with
@@ -353,6 +401,10 @@ def train(
     best_epoch = None
     best_val_loss = 10000
     n_nonfinite_steps = 0
+    stopper = EarlyStopper(early_stop_patience)
+    agent_frames = 0          # this process's training frames; summed over the processes per epoch
+    n_steps = 0
+    t_start = time.time()
 
     if use_sdpa_math_kernel:
         LOG.info('Using the math SDPA kernel for attention')
@@ -430,6 +482,8 @@ def train(
                 optimizer.step()
                 lr_scheduler.step()
                 model.zero_grad()
+                agent_frames += int(train_input.shape[0]) * int(train_input.shape[1])
+                n_steps += 1
 
                 if end_iter_hook is not None and is_rank0:
                     end_iter_hook(model=model, step=step, example=example,
@@ -471,13 +525,36 @@ def train(
                 best_epoch = epoch
                 best_val_loss = last_val_loss
 
-            if (((epoch + 1) % save_epoch == 0) or (epoch == num_train_epochs - 1)) and is_rank0:
+            stop = do_val and stopper.update(last_val_loss)
+            saved = None
+            if (((epoch + 1) % save_epoch == 0) or (epoch == num_train_epochs - 1) or stop) and is_rank0:
                 savefile = f'{savefilestr}_epoch{epoch + 1}.pth'
                 print(f'Saving to file {savefile}')
                 save_model(savefile, model,
                             lr_optimizer=optimizer,
                             scheduler=lr_scheduler,
                             loss=loss_epoch)
+                saved = savefile
+
+            if metrics_file is not None:
+                frames_all = int(distributed.all_reduce_sum(torch.as_tensor(agent_frames, dtype=torch.float64,
+                                                                            device=device)).item())
+                if is_rank0:
+                    append_metrics(metrics_file, {
+                        'epoch': epoch + 1, 'steps': n_steps, 'agent_frames': frames_all,
+                        'lr': lr_scheduler.get_last_lr()[0],
+                        'train_loss': loss_epoch['train'][epoch].item(),
+                        'train_loss_discrete': loss_epoch['train_discrete'][epoch].item(),
+                        'train_loss_continuous': loss_epoch['train_continuous'][epoch].item(),
+                        'val_loss': loss_epoch['val'][epoch].item() if do_val else None,
+                        'val_loss_discrete': loss_epoch['val_discrete'][epoch].item() if do_val else None,
+                        'val_loss_continuous': loss_epoch['val_continuous'][epoch].item() if do_val else None,
+                        'best_val_loss': stopper.best, 'vals_since_best': stopper.since_best,
+                        'saved': saved, 'early_stop': bool(stop), 'elapsed_s': round(time.time() - t_start, 1)})
+            if stop:
+                LOG.info(f'Early stop after epoch {epoch + 1}: {stopper.since_best} validations without a new '
+                         f'lowest validation loss ({stopper.best:.5g})')
+                break
 
             # if np.mod(epoch + 1, 5) == 0:
             # rank 0 picks the random offset, so that all the processes' datasets have the same chunks
