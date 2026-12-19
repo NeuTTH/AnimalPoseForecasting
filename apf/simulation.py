@@ -12,22 +12,24 @@ from experiments.flyllm import BodyCentricKP, RawKP
 LOG = logging.getLogger(__name__)
 
 
-def _wall_excess(keypoints: np.ndarray, half: float) -> np.ndarray:
+def _wall_excess(keypoints: np.ndarray, half) -> np.ndarray:
     """ How far the farthest keypoint is past a square wall |x|, |y| = half (cm), per agent, 0 if inside.
-    keypoints (n_agents, 2 or 3, n_kp). """
-    ex = np.abs(keypoints[:, :2, :]) - half
+    keypoints (n_agents, 2 or 3, n_kp); half a number or one per keypoint, (n_kp,). """
+    ex = np.abs(keypoints[:, :2, :]) - np.asarray(half, float)
     ex = np.where(np.isfinite(ex), ex, -np.inf)
     return np.maximum(0., ex.max(axis=(1, 2)))
 
 
-def _wall_shift(keypoints: np.ndarray, half: float) -> np.ndarray:
-    """ The (dx, dy) per agent that moves every keypoint inside |x|, |y| <= half: (n_agents, 2). A body wider than
-    the arena is centred. """
+def _wall_shift(keypoints: np.ndarray, half) -> np.ndarray:
+    """ The (dx, dy) per agent that moves every keypoint inside |x|, |y| <= half (a number or one per keypoint):
+    (n_agents, 2). A body that cannot fit is moved as far as the tighter side needs. """
+    h = np.asarray(half, float)
     xy = np.where(np.isfinite(keypoints[:, :2, :]), keypoints[:, :2, :], np.nan)
-    hi = np.nanmax(xy, axis=-1)
-    lo = np.nanmin(xy, axis=-1)
-    shift = np.minimum(0., half - hi) + np.maximum(0., -half - lo)
-    return np.nan_to_num(shift)
+    with np.errstate(all='ignore'):
+        down = np.nanmin(h - xy, axis=-1)          # most negative: how far the farthest keypoint is past +half
+        up = np.nanmax(-h - xy, axis=-1)           # most positive: how far past -half
+    shift = np.minimum(0., np.nan_to_num(down)) + np.maximum(0., np.nan_to_num(up))
+    return shift
 
 
 def simulate(
@@ -75,7 +77,8 @@ def simulate(
             is on it.  None (default): no floor.
         floor_pose_index: the pose feature that holds the root height, for floor_z.
         wall_half: labmouse (square arena centred on 0): a wall at |x| = |y| = wall_half (cm) that no simulated keypoint
-            may pass.  None (default): no wall, as trained.  Pose features 0 and 1 must be the root's world x, y.
+            may pass; a number, or one per keypoint (n_kp,) (e.g. the real envelope: the nose reaches farther than the
+            Trunk).  None (default): no wall, as trained.  Pose features 0 and 1 must be the root's world x, y.
         wall_mode: what happens to a step that puts a keypoint past the wall.  'project': the body is moved back
             (every keypoint and the root by the same shift along x and/or y), and the previous-movement input fed back
             is the step actually taken.  'resample': the model's output is drawn again (model.output and the inverse

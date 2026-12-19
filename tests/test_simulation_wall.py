@@ -34,3 +34,11 @@ def test_shift_corner_and_nan_and_3d():
     moved[:, 0] += shift[:, 0, None]
     moved[:, 1] += shift[:, 1, None]
     assert _wall_excess(moved, 33.25)[0] == 0.
+
+
+def test_per_keypoint_half():
+    kp = _body(31., 0.)                                   # x from 29 to 33
+    half = np.array([40., 40., 40., 40., 32.])            # only the last keypoint (x = 33) is held at 32
+    assert np.isclose(_wall_excess(kp, half)[0], 1.)
+    shift = _wall_shift(kp, half)
+    assert np.allclose(shift, [[-1., 0.]])
