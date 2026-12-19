@@ -12,6 +12,24 @@ from experiments.flyllm import BodyCentricKP, RawKP
 LOG = logging.getLogger(__name__)
 
 
+def _wall_excess(keypoints: np.ndarray, half: float) -> np.ndarray:
+    """ How far the farthest keypoint is past a square wall |x|, |y| = half (cm), per agent, 0 if inside.
+    keypoints (n_agents, 2 or 3, n_kp). """
+    ex = np.abs(keypoints[:, :2, :]) - half
+    ex = np.where(np.isfinite(ex), ex, -np.inf)
+    return np.maximum(0., ex.max(axis=(1, 2)))
+
+
+def _wall_shift(keypoints: np.ndarray, half: float) -> np.ndarray:
+    """ The (dx, dy) per agent that moves every keypoint inside |x|, |y| <= half: (n_agents, 2). A body wider than
+    the arena is centred. """
+    xy = np.where(np.isfinite(keypoints[:, :2, :]), keypoints[:, :2, :], np.nan)
+    hi = np.nanmax(xy, axis=-1)
+    lo = np.nanmin(xy, axis=-1)
+    shift = np.minimum(0., half - hi) + np.maximum(0., -half - lo)
+    return np.nan_to_num(shift)
+
+
 def simulate(
     dataset: Dataset,
     model: TransformerModel,
@@ -28,6 +46,10 @@ def simulate(
     arena_bounds: np.ndarray | None = None,
     floor_z: float | None = None,
     floor_pose_index: int | None = None,
+    wall_half: float | None = None,
+    wall_mode: str = 'project',
+    wall_tries: int = 10,
+    wall_stats: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """ Simulates an agent given model and some initialization.
 
@@ -52,6 +74,16 @@ def simulate(
             lifted (every keypoint, and the pose feature floor_pose_index, the root height) until its lowest keypoint
             is on it.  None (default): no floor.
         floor_pose_index: the pose feature that holds the root height, for floor_z.
+        wall_half: labmouse (square arena centred on 0): a wall at |x| = |y| = wall_half (cm) that no simulated keypoint
+            may pass.  None (default): no wall, as trained.  Pose features 0 and 1 must be the root's world x, y.
+        wall_mode: what happens to a step that puts a keypoint past the wall.  'project': the body is moved back
+            (every keypoint and the root by the same shift along x and/or y), and the previous-movement input fed back
+            is the step actually taken.  'resample': the model's output is drawn again (model.output and the inverse
+            operations, so discrete bins and an autoregressive decoder are resampled), up to wall_tries times, keeping
+            the draw with the smallest excess; a draw still past the wall is then projected.
+        wall_tries: draws per frame for wall_mode 'resample'.
+        wall_stats: if a dict, filled with counts: 'frames' (agent-frames simulated), 'violations' (agent-frames whose
+            first draw passed the wall), 'resampled_ok' (fixed by a redraw), 'projected' (moved back).
 
     Returns:
         gt_track: ground truth 2d track at each frame. Used for first burn_in frames.
@@ -129,51 +161,107 @@ def simulate(
             for layer_id, out in enumerate(pred['hidden']):
                 transformed_cache[layer_id, agent_ids, start_frame+curr_frame-1, :] = out[:, -1]
 
-        # Extract velocity from the prediction
-        proc_velocity = dataset.split_output_by_names(pred)['velocity'][:, -1:, :]
+        def _advance(pred):
+            """ pred -> (velocity (A, 2, F), new_pose (A, F), keypoints), for curr_frame; None on a NaN pose. """
+            # Extract velocity from the prediction
+            proc_velocity = dataset.split_output_by_names(pred)['velocity'][:, -1:, :]
 
-        # Invert preprocessing operations to obtain raw velocity
-        velocity_operations = dataset.labels['velocity'].operations
-        preproc_opers = get_post_operations(velocity_operations, 'velocity')
-        velocity = apply_inverse_operations(proc_velocity, preproc_opers)
+            # Invert preprocessing operations to obtain raw velocity
+            velocity_operations = dataset.labels['velocity'].operations
+            preproc_opers = get_post_operations(velocity_operations, 'velocity')
+            velocity = apply_inverse_operations(proc_velocity, preproc_opers)
 
-        # Apply velocity to current pose
-        curr_pose = pred_pose[agent_ids, curr_frame - 1]
-        velocity_op = get_operation(velocity_operations, 'velocity')
-        velocity = np.concatenate([velocity, np.zeros_like(velocity)], axis=1)
+            # Apply velocity to current pose
+            curr_pose = pred_pose[agent_ids, curr_frame - 1]
+            velocity_op = get_operation(velocity_operations, 'velocity')
+            velocity = np.concatenate([velocity, np.zeros_like(velocity)], axis=1)
 
-        new_pose = velocity_op.invert(velocity, x0=curr_pose)[:, -1, :]
-        # a pose operation may keep the rolled-out pose in range (labmouse mousellm.anatomy.AnatomicalPose clips the
-        # joint angles to the data's range)
-        pose_op = get_operation(velocity_operations, 'pose')
-        if hasattr(pose_op, 'constrain'):
-            new_pose = pose_op.constrain(new_pose)
-        pred_pose[agent_ids, curr_frame] = new_pose
-        # a label that is not a change (labmouse VelocityNextPose) is fed back as the change it implies, as the
-        # previous-movement input was in training
-        if hasattr(velocity_op, 'input_velocity'):
-            velocity = velocity_op.input_velocity(velocity, curr_pose)
-        
-        if np.isnan(new_pose).sum() > 0:
+            new_pose = velocity_op.invert(velocity, x0=curr_pose)[:, -1, :]
+            # a pose operation may keep the rolled-out pose in range (labmouse mousellm.anatomy.AnatomicalPose clips the
+            # joint angles to the data's range)
+            pose_op = get_operation(velocity_operations, 'pose')
+            if hasattr(pose_op, 'constrain'):
+                new_pose = pose_op.constrain(new_pose)
+            pred_pose[agent_ids, curr_frame] = new_pose
+            # a label that is not a change (labmouse VelocityNextPose) is fed back as the change it implies, as the
+            # previous-movement input was in training
+            if hasattr(velocity_op, 'input_velocity'):
+                velocity = velocity_op.input_velocity(velocity, curr_pose)
+            
+            if np.isnan(new_pose).sum() > 0:
+                return None
+
+            # Map pose to keypoints
+            pose_op = get_operation(velocity_operations, 'pose')
+            if pose_op is None:
+                keypoints = pred_pose[agent_ids, curr_frame, :]
+            else:
+                if isinstance(pose_op, BodyCentricKP) or isinstance(pose_op, RawKP):
+                    keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame:curr_frame+1, :])[:, 0]
+                else:
+                    keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame, :], agent_identities)
+            if floor_z is not None and keypoints.ndim == 3 and keypoints.shape[-2] == 3:
+                lift = np.maximum(0., floor_z - np.nanmin(keypoints[:, 2, :], axis=-1))      # (n_sim_agents,)
+                if np.any(lift > 0):
+                    keypoints = keypoints.copy()
+                    keypoints[:, 2, :] += lift[:, None]
+                    if floor_pose_index is not None:
+                        pred_pose[agent_ids, curr_frame, floor_pose_index] += lift
+                        new_pose = pred_pose[agent_ids, curr_frame].copy()
+            return velocity, new_pose, keypoints
+
+        out = _advance(pred)
+        if out is None:
             LOG.error(f"Predicted pose contains a NaN, aborting at frame {curr_frame}.")
             break
-
-        # Map pose to keypoints
-        pose_op = get_operation(velocity_operations, 'pose')
-        if pose_op is None:
-            keypoints = pred_pose[agent_ids, curr_frame, :]
-        else:
-            if isinstance(pose_op, BodyCentricKP) or isinstance(pose_op, RawKP):
-                keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame:curr_frame+1, :])[:, 0]
-            else:
-                keypoints = pose_op.invert(pred_pose[agent_ids, curr_frame, :], agent_identities)
-        if floor_z is not None and keypoints.ndim == 3 and keypoints.shape[-2] == 3:
-            lift = np.maximum(0., floor_z - np.nanmin(keypoints[:, 2, :], axis=-1))      # (n_sim_agents,)
-            if np.any(lift > 0):
-                keypoints = keypoints.copy()
-                keypoints[:, 2, :] += lift[:, None]
-                if floor_pose_index is not None:
-                    pred_pose[agent_ids, curr_frame, floor_pose_index] += lift
+        velocity, new_pose, keypoints = out
+        if wall_half is not None:
+            excess = _wall_excess(keypoints, wall_half)                      # (A,)
+            bad = excess > 0
+            if wall_stats is not None:
+                for key in ('frames', 'violations', 'resampled_ok', 'projected'):
+                    wall_stats.setdefault(key, 0)
+                wall_stats['frames'] += len(excess)
+                wall_stats['violations'] += int(bad.sum())
+            if wall_mode == 'resample' and bad.any() and not sanity_check_gt_labels:
+                first_bad = bad.copy()
+                for _ in range(wall_tries):
+                    with torch.no_grad():
+                        pred2 = model.output(model_input[:, frame0:curr_frame, :], mask=mask, is_causal=True)
+                    out2 = _advance(pred2)
+                    if out2 is None:
+                        continue
+                    ex2 = _wall_excess(out2[2], wall_half)
+                    better = bad & (ex2 < excess)
+                    if better.any():
+                        velocity = velocity.copy(); new_pose = new_pose.copy(); keypoints = keypoints.copy()
+                        velocity[better] = out2[0][better]
+                        new_pose[better] = out2[1][better]
+                        keypoints[better] = out2[2][better]
+                        excess = np.where(better, ex2, excess)
+                        bad = excess > 0
+                    if not bad.any():
+                        break
+                if wall_stats is not None:
+                    wall_stats['resampled_ok'] += int((first_bad & ~bad).sum())
+            elif wall_mode not in ('project', 'resample'):
+                raise ValueError(f'wall_mode {wall_mode!r}: project or resample')
+            if bad.any():
+                shift = _wall_shift(keypoints, wall_half)                    # (A, 2)
+                keypoints = keypoints.copy(); new_pose = new_pose.copy()
+                keypoints[:, 0, :] += shift[:, 0, None]
+                keypoints[:, 1, :] += shift[:, 1, None]
+                new_pose[:, :2] += shift
+                # the previous-movement input is the step actually taken
+                curr_pose = pred_pose[agent_ids, curr_frame - 1]
+                velocity_op = get_operation(dataset.labels['velocity'].operations, 'velocity')
+                if not hasattr(velocity_op, 'input_velocity'):
+                    taken = velocity_op.apply(np.stack([curr_pose, new_pose], axis=1))[:, :1]
+                    velocity = velocity.copy()
+                    velocity[bad, :1] = taken[bad]
+                if wall_stats is not None:
+                    wall_stats['projected'] += int(bad.sum())
+        pred_pose[agent_ids, curr_frame] = new_pose
         pred_track[agent_ids, curr_frame] = keypoints
 
         # Compute sensory information
