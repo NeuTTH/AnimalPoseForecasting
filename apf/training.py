@@ -396,6 +396,14 @@ def train(
     d_continuous = train_dataloader.dataset.d_output_continuous
     weight_discrete = d_discrete / (d_discrete + d_continuous)
     LOG.info(f"weight_discrete = {weight_discrete}")
+    # labmouse (calls, apf.vocal): the model's vocal head is trained with its own loss, added with its weight
+    vocal_spec = getattr(model, 'vocal', None) if hasattr(model, 'vocal_head') else None
+    if vocal_spec is not None:
+        from apf import vocal as apf_vocal
+        LOG.info(f"vocal loss weight = {vocal_spec['weight']}")
+        for key in ('train_vocal', 'val_vocal'):
+            if key not in loss_epoch:
+                loss_epoch[key] = torch.full((num_train_epochs,), torch.nan)
     progress_bar = tqdm.tqdm(range(num_training_steps), file=sys.stdout, disable=not is_rank0)
     best_model = model
     best_epoch = None
@@ -417,6 +425,7 @@ def train(
             tr_loss = torch.tensor(0.0).to(device)
             tr_loss_discrete = torch.tensor(0.0).to(device)
             tr_loss_continuous = torch.tensor(0.0).to(device)
+            tr_loss_vocal = torch.tensor(0.0).to(device)
 
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
@@ -443,6 +452,9 @@ def train(
                     loss, loss_discrete, loss_continuous = criterion(
                         example, pred, weight_discrete=weight_discrete, extraout=True
                     )
+                    if vocal_spec is not None:
+                        loss_vocal, _ = apf_vocal.criterion(example, pred['vocal'], vocal_spec)
+                        loss = loss + vocal_spec['weight'] * loss_vocal
                     if not distributed.all_true(torch.isfinite(loss)):
                         nonfinite_reason = 'loss'
                     else:
@@ -478,6 +490,8 @@ def train(
                 tr_loss += tr_loss_step
                 tr_loss_discrete += loss_discrete.detach()
                 tr_loss_continuous += loss_continuous.detach()
+                if vocal_spec is not None:
+                    tr_loss_vocal += loss_vocal.detach()
 
                 optimizer.step()
                 lr_scheduler.step()
@@ -508,13 +522,19 @@ def train(
             loss_epoch['train'][epoch] = tr_loss.item() / nmask_train
             loss_epoch['train_discrete'][epoch] = tr_loss_discrete.item() / nmask_train
             loss_epoch['train_continuous'][epoch] = tr_loss_continuous.item() / nmask_train
+            if vocal_spec is not None:
+                loss_epoch['train_vocal'][epoch] = distributed.all_reduce_sum(tr_loss_vocal).item() / nmask_train
 
             # compute validation loss after this epoch, every val_epoch epochs
             do_val = ((epoch + 1) % val_epoch == 0) or (epoch == num_train_epochs - 1)
             if do_val:
+                val_losses = compute_loss_mixed(fwd_model, val_dataloader, device, train_src_mask,
+                                                weight_discrete=weight_discrete, autocast_dtype=autocast_dtype,
+                                                input_gt=model.input_gt_for_training, vocal_spec=vocal_spec)
                 loss_epoch['val'][epoch], loss_epoch['val_discrete'][epoch], loss_epoch['val_continuous'][epoch] = \
-                    compute_loss_mixed(fwd_model, val_dataloader, device, train_src_mask, weight_discrete=weight_discrete,
-                                       autocast_dtype=autocast_dtype, input_gt=model.input_gt_for_training)
+                    val_losses[:3]
+                if vocal_spec is not None:
+                    loss_epoch['val_vocal'][epoch] = val_losses[3]
                 last_val_loss = loss_epoch['val'][epoch].item()
 
             if end_epoch_hook is not None and is_rank0:
@@ -549,6 +569,9 @@ def train(
                         'val_loss': loss_epoch['val'][epoch].item() if do_val else None,
                         'val_loss_discrete': loss_epoch['val_discrete'][epoch].item() if do_val else None,
                         'val_loss_continuous': loss_epoch['val_continuous'][epoch].item() if do_val else None,
+                        **({} if vocal_spec is None else {
+                            'train_loss_vocal': loss_epoch['train_vocal'][epoch].item(),
+                            'val_loss_vocal': loss_epoch['val_vocal'][epoch].item() if do_val else None}),
                         'best_val_loss': stopper.best, 'vals_since_best': stopper.since_best,
                         'saved': saved, 'early_stop': bool(stop), 'elapsed_s': round(time.time() - t_start, 1)})
             if stop:

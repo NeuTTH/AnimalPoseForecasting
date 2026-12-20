@@ -719,6 +719,17 @@ class TransformerModel(torch.nn.Module):
         # config, primarily for book-keeping
         self.config = config
 
+        # labmouse (calls, apf.vocal): a head of logits for the mouse's own calls beside the pose decoder, and the
+        # 'vocal' input embedding started at zero, so that a model without calls is unchanged by adding them
+        from apf import vocal
+        self.vocal = vocal.spec(config)
+        if self.vocal is not None and vocal.n_logits(self.vocal) > 0:
+            self.vocal_head = torch.nn.Linear(d_model, vocal.n_logits(self.vocal))
+        if self.vocal is not None and self.vocal['zero_init'] and input_idx is not None and 'vocal' in input_idx:
+            emb = self.encoder.encoder_dict['vocal']
+            torch.nn.init.zeros_(emb.weight)
+            torch.nn.init.zeros_(emb.bias)
+
         self.init_weights()
 
     def init_weights(self) -> None:
@@ -782,6 +793,7 @@ class TransformerModel(torch.nn.Module):
             output = self.transformer_encoder(src, mask=mask, is_causal=is_causal)
 
         # project back to d_output space
+        last_hidden = output
         if gt is not None:
             output = self.decoder(output, gt=gt)
         else:
@@ -794,6 +806,9 @@ class TransformerModel(torch.nn.Module):
             output = {'continuous': output_continuous, 'discrete': output_discrete}
         else:
             output = {'continuous': output}
+
+        if hasattr(self, 'vocal_head'):
+            output['vocal'] = self.vocal_head(last_hidden)      # logits, apf.vocal.head_layout
 
         if return_hidden:
             output['hidden'] = hidden_states
@@ -1438,13 +1453,16 @@ def compute_loss(model, dataloader, dataset, device, mask, criterion, config):
             return loss
 
 
-def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocast_dtype=None, input_gt=False):
+def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocast_dtype=None, input_gt=False,
+                       vocal_spec=None):
     """ Average loss of model over all examples in dataloader, in eval mode.
 
     autocast_dtype: if not None (e.g. torch.bfloat16), runs the model forward pass under torch.autocast
     with this dtype. The loss itself is always computed in float32.
     input_gt: if True, passes the ground-truth discrete labels to the model (teacher forcing, for the
     flattened decoders).
+    vocal_spec: labmouse, apf.vocal.spec(config): if not None, the loss includes the weighted vocal loss, and the
+    unweighted vocal loss per frame is returned as a fourth value.
     """
     model.eval()
     with torch.no_grad():
@@ -1452,6 +1470,7 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
         loss = torch.tensor(0.0).to(device)
         loss_discrete = torch.tensor(0.0).to(device)
         loss_continuous = torch.tensor(0.0).to(device)
+        loss_vocal = torch.tensor(0.0).to(device)
         nmask = 0
         for i, example in enumerate(dataloader):
             with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
@@ -1464,6 +1483,11 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
             loss_curr, loss_discrete_curr, loss_continuous_curr = mixed_causal_criterion(
                 example, pred, weight_discrete=weight_discrete, extraout=True
             )
+            if vocal_spec is not None and 'vocal' in pred:
+                from apf import vocal
+                loss_vocal_curr, _ = vocal.criterion(example, pred['vocal'], vocal_spec)
+                loss_vocal += loss_vocal_curr
+                loss_curr = loss_curr + vocal_spec['weight'] * loss_vocal_curr
             nmask += example['useoutputmask'].sum().detach()
             all_loss[i] = loss_curr
             loss += loss_curr
@@ -1475,6 +1499,8 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
         loss = distributed.all_reduce_sum(loss).item() / nmask
         loss_discrete = distributed.all_reduce_sum(loss_discrete).item() / nmask
         loss_continuous = distributed.all_reduce_sum(loss_continuous).item() / nmask
+        if vocal_spec is not None:
+            return loss, loss_discrete, loss_continuous, distributed.all_reduce_sum(loss_vocal).item() / nmask
         return loss, loss_discrete, loss_continuous
 
 

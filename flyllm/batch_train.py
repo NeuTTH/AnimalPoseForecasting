@@ -100,6 +100,11 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
                restartmodelfile=restartmodelfile_maybe, mode='train', res=res,
                # model files hold their configs, which hold numpy arrays, which weights_only loading refuses
                weights_only=False)
+    if config.get('init_weights_from') and restartmodelfile_maybe is None:
+        # labmouse (calls): start from another model's weights (e.g. the same model trained without calls), with a
+        # fresh optimizer and schedule; a restart keeps its own weights
+        from apf import vocal
+        vocal.load_weights(res['model'], config['init_weights_from'], device)
     if restartmodelfile_maybe is not None:
         # the restored learning rate was scaled for the GPU count the model was trained on, which is 1 for model
         # files saved before the count was
@@ -261,6 +266,11 @@ def main():
     # saved with the models, via model.config
     res['config']['code_version'] = version
     res['val_dataset'] = restrict_val_sessions(res['config'], res['val_dataset'])
+    # labmouse (calls, apf.vocal): join the calls to the windows as they are loaded; the cached datasets are untouched
+    from apf import vocal
+    cfg = res['config']
+    res['train_dataset'] = vocal.wrap(res['train_dataset'], cfg.get('train_shards') or [cfg['intrainfilestr']], cfg)
+    res['val_dataset'] = vocal.wrap(res['val_dataset'], [cfg['invalfilestr']], cfg)
     gpu_count = args.gpus if args.gpus is not None else torch.cuda.device_count()
     LOG.info(f'Training on {gpu_count} GPU(s), with an effective batch size of '
              f'{gpu_count * res["config"]["batch_size"]}')
