@@ -252,6 +252,90 @@ def test_weights_of_a_model_without_calls_load_and_predict_the_same():
             pass
 
 
+class TinyDataset(torch.utils.data.Dataset):
+    """A stand-in for apf.dataset.Dataset with what train() and VocalDataset read: tiled chunks of random pose
+    inputs and labels over two tracked stretches per mouse, on the two sessions of write_sidecar."""
+    d_input, d_output_discrete, d_output_continuous, discretize_nbins = 5, 1, 2, 4
+
+    def __init__(self, vid, seed=0):
+        from apf.dataset import Session, compute_chunk_indices
+        self.frame_videoidx = vid
+        self.context_length = L
+        self.useoutputmask = None
+        self.sessions = [Session(start_frame=s, duration=180, agent_id=a) for s in (5, 205) for a in (0, 1)]
+        self._tile = lambda off: compute_chunk_indices(self.sessions, L, start_offset=off, useoutputmask=None)
+        self.chunk_indices = self._tile(0)
+        self.rng = np.random.default_rng(seed)
+
+    def get_input_shapes(self):
+        return OrderedDict(pose=[0, 5]), OrderedDict(pose=(5,))
+
+    def recompute_chunk_indices(self, start_offset=None):
+        self.chunk_indices = self._tile(self.rng.integers(L) if start_offset is None else start_offset)
+
+    def __len__(self):
+        return len(self.chunk_indices)
+
+    def __getitem__(self, i):
+        s, a = self.chunk_indices[i]
+        onehot = np.eye(4, dtype=np.float32)[self.rng.integers(4, size=L)]
+        return {'input': self.rng.normal(size=(L, 5)).astype(np.float32),
+                'labels': self.rng.normal(size=(L, 2)).astype(np.float32), 'labels_discrete': onehot,
+                'useoutputmask': np.ones(L, bool),
+                'metadata': {'start_frame': int(s), 'duration': L, 'agent_id': int(a)}}
+
+
+def test_training_loop_adds_logs_and_validates_the_vocal_loss():
+    import json
+    from apf.training import chunk_counts_by_start_offset, train
+    with tempfile.TemporaryDirectory() as d:
+        on, act, span, vid = write_sidecar(d)
+        cfg = {'datadir': d, 'vocal': {'sidecar_dir': d, 'inputs': ['onset', 'active', 'since'], 'aux': ['pair']}}
+        tr = vocal.wrap(TinyDataset(vid), ['file.npz'], cfg)
+        va = vocal.wrap(TinyDataset(vid, seed=1), ['file.npz'], cfg)
+        np.testing.assert_array_equal(chunk_counts_by_start_offset(tr), chunk_counts_by_start_offset(tr.base))
+        idx, szs = tr.get_input_shapes()
+        torch.manual_seed(0)
+        model = TransformerModel(tr.d_input, 2, d_model=16, nhead=2, d_hid=16, nlayers=1, dropout=0., input_idx=idx,
+                                 input_szs=szs, embedding_types={}, embedding_params={}, d_output_discrete=1,
+                                 nbins=4, config=cfg)
+        loader = lambda ds, sh: torch.utils.data.DataLoader(ds, batch_size=8, shuffle=sh)     # noqa: E731
+        metrics = os.path.join(d, 'metrics.jsonl')
+        head0 = model.vocal_head.weight.detach().clone()
+        emb0 = model.encoder.encoder_dict['vocal'].weight.detach().clone()
+        _, _, loss = train(train_dataloader=loader(tr, True), val_dataloader=loader(va, False), model=model,
+                           num_train_epochs=3, optimizer_args={'lr': 1e-2}, max_grad_norm=1.0, metrics_file=metrics,
+                           savefilestr=os.path.join(d, 'm'), save_epoch=3)
+        rows = [json.loads(x) for x in open(metrics)]
+        assert len(rows) == 3 and all(np.isfinite(r['train_loss_vocal']) and np.isfinite(r['val_loss_vocal']) for r in rows)
+        assert rows[-1]['train_loss_vocal'] < rows[0]['train_loss_vocal']           # the head learns the call rate
+        for r in rows:                                                              # the total holds the vocal part
+            pose = (1 - 1 / 3) * r['val_loss_continuous'] + (1 / 3) * r['val_loss_discrete']
+            np.testing.assert_allclose(r['val_loss'], pose + r['val_loss_vocal'], rtol=1e-4)
+        assert not torch.equal(model.vocal_head.weight, head0)
+        assert not torch.equal(model.encoder.encoder_dict['vocal'].weight, emb0)   # the zero-started input learns
+        assert os.path.exists(os.path.join(d, 'm_epoch3.pth')) and 'val_vocal' in loss
+
+
+def test_wrapped_shards_count_every_part_and_read_each_parts_calls():
+    from apf.dataset import ShardedDataset
+    from apf.training import chunk_counts_by_start_offset
+    with tempfile.TemporaryDirectory() as d:
+        on, act, span, vid = write_sidecar(d, 'a')
+        write_sidecar(d, 'b')
+        z = dict(np.load(os.path.join(d, 'b_usv.npz')))
+        z['onset'] = z['onset'] * 0                                  # the second file has no assigned calls
+        np.savez(os.path.join(d, 'b_usv.npz'), **z)
+        sh = ShardedDataset([TinyDataset(vid), TinyDataset(vid, seed=1)])
+        ds = vocal.wrap(sh, ['a.npz', 'b.npz'], {'datadir': d, 'vocal': {'sidecar_dir': d}})
+        one = chunk_counts_by_start_offset(TinyDataset(vid))
+        np.testing.assert_array_equal(chunk_counts_by_start_offset(ds), 2 * one)
+        n = len(sh.parts[0])
+        assert len(ds) == 2 * n
+        assert sum(int(ds[i]['vocal_y_onset'].sum()) for i in range(n)) > 0
+        assert sum(int(ds[i]['vocal_y_onset'].sum()) for i in range(n, 2 * n)) == 0
+
+
 def test_sampling_follows_the_logits():
     v = vocal.spec({'vocal': {'sidecar_dir': 'x'}})
     rng = np.random.default_rng(0)

@@ -274,6 +274,13 @@ class VocalDataset(torch.utils.data.Dataset):
         item.update(y)
         return item
 
+    def chunk_counts_by_start_offset(self) -> np.ndarray:
+        """ As the wrapped dataset's (apf.training.chunk_counts_by_start_offset looks for this method on the class:
+        without it a wrapped ShardedDataset would be counted as its first part alone, and the learning rate
+        schedule laid out over too few steps). """
+        from apf.training import chunk_counts_by_start_offset
+        return chunk_counts_by_start_offset(self.base)
+
     def __getattr__(self, name):
         if name in ('base', 'v', 'vparts') or name.startswith('__'):
             raise AttributeError(name)
