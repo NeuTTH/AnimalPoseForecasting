@@ -160,9 +160,12 @@ def labels(v: dict, on: np.ndarray, act: np.ndarray, span: np.ndarray, has: np.n
             y, m = on[j].any(1), ok
         else:                                                  # soon15, soon60: an own onset within the next K frames
             K = int(name[4:])
-            c_own = np.concatenate([[0], np.cumsum(on[:, agent] > 0)])
-            c_un = np.concatenate([[0], np.cumsum(on[:, 2] > 0)])
-            a, b = np.minimum(nxt, len(on)), np.minimum(nxt + K, len(on))
+            lo_ = min(s + 1, len(on))                          # sums over the window's own frames only: a sum over
+            seg = on[lo_:min(e + K + 1, len(on))]              # the whole file per window made loading 10x slower
+            c_own = np.concatenate([[0], np.cumsum(seg[:, agent] > 0)])
+            c_un = np.concatenate([[0], np.cumsum(seg[:, 2] > 0)])
+            a = np.minimum(nxt, len(on)) - lo_
+            b = np.minimum(nxt + K, len(on)) - lo_
             y = (c_own[b] - c_own[a]) > 0
             m = ok & (nxt + K <= hi) & (y | ((c_un[b] - c_un[a]) == 0))
         out[f'vocal_y_{name}'] = np.asarray(y, np.int64).reshape(n)
