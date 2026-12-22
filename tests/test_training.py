@@ -164,3 +164,32 @@ def test_input_noise_from_config_maps_the_group_to_its_features():
     assert input_noise_from_config({'train_input_noise': [{'group': 'velocity', 'sigma': 2, 'p': 0.75},
                                                           {'group': 'pose', 'sigma': 0.5, 'p': 0.5}]}, ds) == \
         [{'start': 0, 'stop': 25, 'sigma': 2.0, 'p': 0.75}, {'start': 25, 'stop': 47, 'sigma': 0.5, 'p': 0.5}]
+
+
+def test_harden_discrete_targets_makes_two_hot_targets_one_hot():
+    """ labmouse speed hill-climb: hard_discrete_targets turns the stored two-hot targets (features and bins
+    flattened) into one-hot at the bin with the most weight, feature by feature; non-finite rows stay as they are. """
+    from apf.training import harden_discrete_targets
+    nbins = 4
+    t = torch.tensor([[0.7, 0.3, 0., 0., 0., 0., 0.4, 0.6]])            # 2 features x 4 bins
+    h = harden_discrete_targets(t, nbins)
+    assert torch.equal(h, torch.tensor([[1., 0., 0., 0., 0., 0., 0., 1.]]))
+    t = torch.tensor([[[0.2, 0.8, 0., 0.], [float('nan')] * 4]]).reshape(1, 1, 8)
+    h = harden_discrete_targets(t, nbins)
+    assert torch.equal(h[0, 0, :4], torch.tensor([0., 1., 0., 0.])) and torch.isnan(h[0, 0, 4:]).all()
+    assert h.shape == t.shape
+
+
+def test_train_takes_the_speed_hill_climb_settings_from_the_config():
+    """ loss_weight_discrete and hard_discrete_targets are train() parameters, so batch_train passes them from the
+    config (function_args_from_config), and the default config defines them with the old behaviour. """
+    import json
+    import os
+    from apf.training import train
+    from apf.utils import function_args_from_config
+    cfg = {'loss_weight_discrete': 0.5, 'hard_discrete_targets': True, 'init_weights_file': '/x.pth'}
+    assert function_args_from_config(cfg, train) == {'loss_weight_discrete': 0.5, 'hard_discrete_targets': True}
+    default = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                          'mousellm', 'config_mouse_llm_default.json')))
+    assert default['loss_weight_discrete'] is None and default['hard_discrete_targets'] is False
+    assert default['init_weights_file'] is None

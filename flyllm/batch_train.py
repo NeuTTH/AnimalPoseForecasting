@@ -113,6 +113,12 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
             LOG.info(f'{restartmodelfile} was trained on {saved_gpu_count} GPU(s), with {saved_lr_gpu_scaling} '
                      f'learning rate scaling, so scaling its learning rate by {lr_scale:.3g}')
             scale_learning_rate_bang_bang(res['optimizer'], res['lr_scheduler'], lr_scale)
+    if config.get('init_weights_file') and restartmodelfile_maybe is None:
+        # labmouse (speed hill-climb): a fine-tune starts from another run's weights, with a new optimizer and
+        # learning-rate schedule (a restart, --restartmodelfile, keeps the old ones)
+        state = torch.load(config['init_weights_file'], map_location='cpu', weights_only=False)
+        res['model'].load_state_dict(state['model'])
+        LOG.info(f"Initialized the model's weights from {config['init_weights_file']}")
     # saved with the models, via model.config
     config['train_gpu_count'] = gpu_count
     model = res['model']

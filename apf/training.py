@@ -220,6 +220,16 @@ def append_metrics(path: str | None, row: dict) -> None:
         f.write(json.dumps({k: clean(v) for k, v in row.items()}) + '\n')
 
 
+def harden_discrete_targets(labels_discrete: torch.Tensor, nbins: int) -> torch.Tensor:
+    """ labmouse (speed hill-climb): two-hot discrete targets, (..., n_features * nbins) as the datasets store them,
+    made one-hot at each feature's bin with the most weight. Rows that are not finite are returned unchanged. """
+    shape = labels_discrete.shape
+    x = labels_discrete.reshape(shape[:-1] + (-1, nbins))
+    hard = torch.nn.functional.one_hot(torch.nan_to_num(x, nan=-1.).argmax(-1), nbins).to(x.dtype)
+    ok = torch.isfinite(x).all(-1, keepdim=True)
+    return torch.where(ok, hard, x).reshape(shape)
+
+
 def train(
         train_dataloader: DataLoader | None = None,
         val_dataloader: DataLoader | None = None,
@@ -245,6 +255,8 @@ def train(
         input_noise: dict | None = None,
         early_stop_patience: int | None = None,
         metrics_file: str | None = None,
+        loss_weight_discrete: float | None = None,
+        hard_discrete_targets: bool = False,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
 
@@ -296,6 +308,12 @@ def train(
             restricts attention to PyTorch's unfused implementation. This was needed to avoid nans in
             training, but it is slower than the fused kernels PyTorch otherwise chooses, and stores the full
             attention matrix. Defaults to True.
+        loss_weight_discrete: labmouse (speed hill-climb). The weight of the discrete outputs' cross-entropy in the
+            loss, (1 - w) * continuous L1 + w * discrete CE, in training and validation. None (default): the share
+            of discrete outputs, d_output_discrete / d_output, as before.
+        hard_discrete_targets: labmouse (speed hill-climb). If True, the training targets of the discrete outputs
+            are one-hot at the bin with the most weight instead of the two-hot targets the dataset stores
+            (discretize_labels soften_to_ends); validation keeps the stored targets. Defaults to False.
         early_stop_patience: labmouse (scaling study). If set, training stops after this many validations in a
             row without a new lowest validation loss (EarlyStopper); the model of the epoch it stops at is saved,
             and the best model as usual. The learning rate schedule is still laid out over num_train_epochs, so a
@@ -394,8 +412,11 @@ def train(
     # Train
     d_discrete = train_dataloader.dataset.d_output_discrete
     d_continuous = train_dataloader.dataset.d_output_continuous
-    weight_discrete = d_discrete / (d_discrete + d_continuous)
-    LOG.info(f"weight_discrete = {weight_discrete}")
+    weight_discrete = d_discrete / (d_discrete + d_continuous) if loss_weight_discrete is None else float(loss_weight_discrete)
+    LOG.info(f"weight_discrete = {weight_discrete}" + ('' if loss_weight_discrete is None else ' (loss_weight_discrete)'))
+    if hard_discrete_targets:
+        LOG.info('hard_discrete_targets: training targets of the discrete outputs are one-hot (the bin with the most '
+                 'weight); validation keeps the soft targets')
     progress_bar = tqdm.tqdm(range(num_training_steps), file=sys.stdout, disable=not is_rank0)
     best_model = model
     best_epoch = None
@@ -440,8 +461,12 @@ def train(
                 if not distributed.all_true(pred_finite):
                     nonfinite_reason = 'prediction'
                 else:
+                    tgt = example
+                    if hard_discrete_targets and pred.get('discrete') is not None:
+                        tgt = {**example, 'labels_discrete': harden_discrete_targets(example['labels_discrete'],
+                                                                                     pred['discrete'].shape[-1])}
                     loss, loss_discrete, loss_continuous = criterion(
-                        example, pred, weight_discrete=weight_discrete, extraout=True
+                        tgt, pred, weight_discrete=weight_discrete, extraout=True
                     )
                     if not distributed.all_true(torch.isfinite(loss)):
                         nonfinite_reason = 'loss'
