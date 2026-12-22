@@ -175,14 +175,12 @@
  "early_stop_patience": null,
  "metrics_file": "/scratch/tt1131/vocal_forecasting/runs/speed_v1/ft_w50/metrics.jsonl",
  "vfscale": {
-  "study": "scale_v1",
-  "run": "d2048_f1_s456",
-  "phase": "grid",
-  "fraction": 1.0,
+  "study": "speed_v1",
+  "run": "ft_w50",
+  "phase": "S1",
+  "init_from": "scale_v1/d2048_f1_s456 bestepoch17",
   "pool": "qc_pass",
-  "agent_frames": 1000000000.0,
-  "eval_every": 50000000.0,
-  "apf_tag": "scale-v2"
+  "fraction": 1.0
  },
  "num_train_epochs": 3,
  "val_epoch": 1,
