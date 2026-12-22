@@ -39,11 +39,31 @@ def make_arrays(seed=0):
     return on, act, span, np.ones(T, bool)
 
 
+def make_codes(on, act, K=3, seed=1):
+    """A content code per call (1..K, every fifth call without one): c (T, 3) at the onsets, p (T,) in progress."""
+    rng = np.random.default_rng(seed)
+    c = np.zeros((T, 3), np.uint16)
+    p = np.zeros(T, np.uint16)
+    n = 0
+    for f in range(T):
+        for col in range(3):
+            if on[f, col]:
+                n += 1
+                c[f, col] = 0 if n % 5 == 0 else rng.integers(1, K + 1)
+                e = f
+                while e < T and act[e, col] and (e == f or not on[e, col]):
+                    e += 1
+                p[f:e] = c[f, col]
+    return c, p
+
+
 def write_sidecar(folder, stem='file'):
     on, act, span, has = make_arrays()
     vid = np.repeat([3, 7], 200)
+    c_type, p_type = make_codes(on, act)
     np.savez(os.path.join(folder, f'{stem}_usv.npz'), videoidx=vid, onset=on[:, :2], onset_un=on[:, 2],
-             span=span, span_un=np.zeros(T, np.uint8), active=act[:, :2], active_un=act[:, 2], has_summary=has)
+             span=span, span_un=np.zeros(T, np.uint8), active=act[:, :2], active_un=act[:, 2], has_summary=has,
+             c_type=c_type, p_type=p_type)
     with open(os.path.join(folder, f'{stem}_sessions.csv'), 'w') as f:
         f.write('videoidx,sex_0,sex_1\n3,male,female\n7,female,female\n')
     return on, act, span, vid
@@ -334,6 +354,97 @@ def test_wrapped_shards_count_every_part_and_read_each_parts_calls():
         assert len(ds) == 2 * n
         assert sum(int(ds[i]['vocal_y_onset'].sum()) for i in range(n)) > 0
         assert sum(int(ds[i]['vocal_y_onset'].sum()) for i in range(n, 2 * n)) == 0
+
+
+def test_content_spec_layout_and_channel_count():
+    v = vocal.spec({'vocal': {'sidecar_dir': 'x', 'coding': 'state3', 'inputs': ['onset', 'active', 'heard:type:3'],
+                              'content': [{'code': 'type', 'classes': 3}, {'code': 'squeak', 'classes': 2, 'weight': 1}]}})
+    assert vocal.head_layout(v) == [('state', 0, 3), ('c:type', 3, 3), ('c:squeak', 6, 2)] and vocal.n_logits(v) == 8
+    assert vocal.n_channels(v) == 5 and v['content'][0]['weight'] == 0.2 and v['content'][1]['weight'] == 1.0
+    for bad in ({'content': [{'code': 'type'}]}, {'content': [{'code': 'type', 'classes': 3}], 'coding': None},
+                {'inputs': ['heard:type']}):
+        try:
+            vocal.spec({'vocal': {'sidecar_dir': 'x', **bad}})
+            raise RuntimeError(f'{bad} accepted')
+        except AssertionError:
+            pass
+
+
+def test_content_labels_are_scored_only_where_the_mouse_starts_a_call_with_a_code():
+    on, act, span, has = make_arrays()
+    c, p = make_codes(on, act)
+    v = vocal.spec({'vocal': {'sidecar_dir': 'x', 'coding': 'state3', 'content': [{'code': 'type', 'classes': 3}]}})
+    y = vocal.labels(v, on, act, span, has, 200, 0, 199, 0, {'type': c})
+    nxt = np.arange(1, 200)
+    expect = (on[nxt, 0] > 0) & (c[nxt, 0] > 0) & (on[nxt, 2] == 0)
+    np.testing.assert_array_equal(y['vocal_m_c:type'], expect)
+    np.testing.assert_array_equal(y['vocal_y_c:type'][expect], c[nxt, 0][expect] - 1)
+    assert expect.sum() > 0 and ((on[nxt, 0] > 0) & (c[nxt, 0] == 0)).sum() > 0     # some calls have no code
+
+
+def test_heard_type_is_the_code_of_the_call_in_progress_and_causal():
+    on, act, _, _ = make_arrays()
+    c, p = make_codes(on, act)
+    x = vocal.channels(['active', 'heard:type:3'], on, act, 0, 0, 200, 0, prog={'type': p})
+    assert x.shape == (200, 4)
+    for k in (1, 2, 3):
+        np.testing.assert_array_equal(x[:, k], p[:200] == k)
+    assert (x[:, 1:].sum(1) <= x[:, 0]).all()                    # a type only while a call is in progress
+    p2 = p.copy()
+    p2[101:] = 0
+    np.testing.assert_array_equal(x[:101], vocal.channels(['active', 'heard:type:3'], on, act, 0, 0, 200, 0, prog={'type': p2})[:101])
+    np.testing.assert_array_equal(x, vocal.channels(['active', 'heard:type:3'], on, act, 0, 0, 200, 1, prog={'type': p}))
+
+
+def test_content_loss_has_its_own_weight_and_does_not_enter_the_call_loss():
+    v = vocal.spec({'vocal': {'sidecar_dir': 'x', 'coding': 'state3', 'weight': 0.2,
+                              'content': [{'code': 'type', 'classes': 3, 'weight': 0.5}]}})
+    B = 2
+    logits = torch.zeros(B, L, vocal.n_logits(v), requires_grad=True)
+    ex = {'vocal_y_state': torch.zeros(B, L, dtype=torch.long), 'vocal_m_state': torch.ones(B, L, dtype=torch.bool),
+          'vocal_y_c:type': torch.zeros(B, L, dtype=torch.long), 'vocal_m_c:type': torch.zeros(B, L, dtype=torch.bool),
+          'useoutputmask': torch.ones(B, L, dtype=torch.bool)}
+    ex['vocal_m_c:type'][0, :4] = True                            # four onsets with a code
+    loss, parts = vocal.criterion(ex, logits, v)
+    np.testing.assert_allclose(loss.item(), B * L * np.log(3), rtol=1e-6)        # the call's coding alone
+    cl = vocal.content_loss(parts, v)
+    np.testing.assert_allclose(cl.item(), 0.5 * 4 * np.log(3), rtol=1e-6)        # weight x summed cross-entropy
+    cl.backward()
+    g = logits.grad
+    assert g[0, :4, 3:].abs().sum() > 0 and g[:, :, :3].abs().sum() == 0 and g[0, 4:, 3:].abs().sum() == 0
+    assert vocal.content_loss(parts, vocal.spec({'vocal': {'sidecar_dir': 'x'}})) == 0.
+
+
+def test_dataset_and_training_loop_with_a_content_head_and_the_heard_type():
+    import json
+    from apf.training import train
+    with tempfile.TemporaryDirectory() as d:
+        on, act, span, vid = write_sidecar(d)
+        cfg = {'datadir': d, 'vocal': {'sidecar_dir': d, 'coding': 'state3', 'weight': 0.2,
+                                       'inputs': ['onset', 'active', 'heard:type:3'],
+                                       'content': [{'code': 'type', 'classes': 3, 'weight': 1.0}]}}
+        tr = vocal.wrap(TinyDataset(vid), ['file.npz'], cfg)
+        va = vocal.wrap(TinyDataset(vid, seed=1), ['file.npz'], cfg)
+        item = tr[0]
+        assert item['input'].shape == (L, 5 + 5) and 'vocal_y_c:type' in item and tr.get_input_shapes()[1]['vocal'] == (5,)
+        idx, szs = tr.get_input_shapes()
+        torch.manual_seed(0)
+        model = TransformerModel(tr.d_input, 2, d_model=16, nhead=2, d_hid=16, nlayers=1, dropout=0., input_idx=idx,
+                                 input_szs=szs, embedding_types={}, embedding_params={}, d_output_discrete=1,
+                                 nbins=4, config=cfg)
+        assert model.vocal_head.out_features == 6
+        w0 = model.vocal_head.weight.detach().clone()
+        loader = lambda ds, sh: torch.utils.data.DataLoader(ds, batch_size=8, shuffle=sh)     # noqa: E731
+        metrics = os.path.join(d, 'metrics.jsonl')
+        train(train_dataloader=loader(tr, True), val_dataloader=loader(va, False), model=model, num_train_epochs=2,
+              optimizer_args={'lr': 1e-2}, max_grad_norm=1.0, metrics_file=metrics,
+              savefilestr=os.path.join(d, 'm'), save_epoch=2)
+        rows = [json.loads(x) for x in open(metrics)]
+        assert all(np.isfinite(r['val_loss']) and np.isfinite(r['val_loss_vocal']) for r in rows)
+        assert not torch.equal(model.vocal_head.weight[3:], w0[3:])               # the content logits were trained
+        z = np.zeros(6)
+        z[3:] = [-10, 10, -10]
+        assert vocal.sample_content(z, vocal.spec(cfg), np.random.default_rng(0)) == {'type': 2}
 
 
 def test_sampling_follows_the_logits():

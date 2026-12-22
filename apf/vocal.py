@@ -14,6 +14,14 @@ config['vocal'] (absent or null: no calls anywhere):
     shuffle       null: each session's own calls; 'transplant': the calls of another session of the same
                   pairing; 'half': its own calls half a session away (controls)                    null
     zero_init     start the vocal input embedding at zero (a pose-only checkpoint then predicts as before)  true
+    content       what the call is, as further outputs at the frame a call of the mouse starts: a list of
+                  {code, classes, weight}. `code` names a content code of the sidecar (its c_<code> array, 1-based,
+                  0 = the call has none: e.g. ridge3, cat12, grid5 / grid8 / grid16 for the cell of the QLVM torus
+                  point, squeak, loud4); `classes` its number of classes; `weight` (0.2) the weight of its
+                  cross-entropy beside the pose loss, apart from `weight`. Scored only at onsets whose call has
+                  the code.                                                                        []
+A channel 'heard:<code>:<classes>' in `inputs` is the code of the call in progress in the pair (the sidecar's
+p_<code>), one-hot, whoever calls: `classes` columns, all 0 when no call is in progress or it has no code.
 
 Time: input frame t carries the calls of frame t; the labels at t are about frame t + 1, as the movement labels.
 """
@@ -38,7 +46,18 @@ CHANNELS = ['onset', 'active',                 # a call of the pair starts / is 
 DUR_EDGES = np.array([1, 2, 3, 4, 7])          # frames spanned -> class: 1, 2, 3, 4-6, >= 7
 HEADS = {'onset': 2, 'dur': len(DUR_EDGES), 'state': 3, 'pair': 2, 'soon15': 2, 'soon60': 2}
 DEFAULTS = {'inputs': ['onset', 'active'], 'coding': 'onset+dur', 'aux': [], 'weight': 1.0, 'shuffle': None,
-            'zero_init': True}
+            'zero_init': True, 'content': []}
+
+
+def heard(name: str) -> tuple[str, int] | None:
+    """ ('code', classes) of a 'heard:<code>:<classes>' channel name, else None. """
+    parts = name.split(':')
+    return (parts[1], int(parts[2])) if len(parts) == 3 and parts[0] == 'heard' else None
+
+
+def n_channels(v: dict) -> int:
+    """ Columns of the 'vocal' input group. """
+    return sum(heard(c)[1] if heard(c) else 1 for c in v['inputs'])
 
 
 def spec(config: dict | None) -> dict | None:
@@ -50,22 +69,30 @@ def spec(config: dict | None) -> dict | None:
     assert not unknown, f'unknown vocal settings {sorted(unknown)}'
     out = {**DEFAULTS, **v}
     assert out.get('sidecar_dir'), "config['vocal'] needs sidecar_dir"
-    bad = [c for c in out['inputs'] if c not in CHANNELS]
+    bad = [c for c in out['inputs'] if c not in CHANNELS and not heard(c)]
     assert not bad, f'unknown vocal input channels {bad}; known: {CHANNELS}'
     assert out['coding'] in ('onset+dur', 'onset', 'state3', None), f"unknown vocal coding {out['coding']}"
     assert all(a in ('pair', 'soon15', 'soon60') for a in out['aux']), f"unknown vocal aux outputs {out['aux']}"
     assert out['shuffle'] in (None, 'transplant', 'half'), f"unknown vocal shuffle {out['shuffle']}"
+    content = []
+    for c in out['content'] or []:
+        assert set(c) <= {'code', 'classes', 'weight'} and 'code' in c and int(c.get('classes', 0)) > 1, \
+            f'a content output needs code and classes (and may have weight): {c}'
+        content.append({'code': str(c['code']), 'classes': int(c['classes']), 'weight': float(c.get('weight', 0.2))})
+    assert not content or out['coding'], 'content outputs need a coding of the call itself'
+    out['content'] = content
     return out
 
 
 def head_layout(v: dict) -> list[tuple[str, int, int]]:
-    """ The vocal head's logits: (name, first logit, number of classes), in order. """
+    """ The vocal head's logits: (name, first logit, number of classes), in order: the coding of the call, the
+    auxiliary outputs, then one 'c:<code>' per content output. """
     names = {'onset+dur': ['onset', 'dur'], 'onset': ['onset'], 'state3': ['state'], None: []}[v['coding']]
-    names += list(v['aux'])
+    names = [(n, HEADS[n]) for n in names + list(v['aux'])] + [(f"c:{c['code']}", c['classes']) for c in v['content']]
     out, i = [], 0
-    for n in names:
-        out.append((n, i, HEADS[n]))
-        i += HEADS[n]
+    for n, k in names:
+        out.append((n, i, k))
+        i += k
     return out
 
 
@@ -88,11 +115,12 @@ def duration_frames(cls: int, rng: np.random.Generator) -> int:
 
 
 def channels(names: list[str], on: np.ndarray, act: np.ndarray, lo: int, s: int, e: int, agent: int,
-             sex: tuple = (0, 0)) -> np.ndarray:
+             sex: tuple = (0, 0), prog: dict | None = None) -> np.ndarray:
     """ The input channels of frames [s, e) for one mouse, (e - s, len(names)) float32.
 
     on, act: (T, 3) call onsets / calls in progress per frame for mouse 0, mouse 1 and calls without an emitter.
     lo: the first frame history may use (the session's start; at most LOOK frames before s are read).
+    prog: for 'heard:<code>:<classes>' channels, {code: (T,) the code of the call in progress in each frame}.
     Every channel of frame t depends on frames <= t only. """
     lo = max(lo, s - LOOK)
     o, a = on[lo:e].astype(bool), act[lo:e].astype(bool)
@@ -105,6 +133,14 @@ def channels(names: list[str], on: np.ndarray, act: np.ndarray, lo: int, s: int,
         last = np.maximum.accumulate(np.where(pair_act, idx, -LOOK - 1))
         since = np.log1p(np.minimum(idx - last, LOOK)) / np.log1p(LOOK)
     for n in names:
+        if heard(n):
+            code, K = heard(n)
+            x = np.asarray(prog[code][lo:e], np.int64)
+            oh = np.zeros((len(x), K), np.float32)
+            ok = (x > 0) & (x <= K)
+            oh[np.flatnonzero(ok), x[ok] - 1] = 1
+            cols.extend(oh[k:].T)
+            continue
         if n == 'onset':
             c = pair_on
         elif n == 'active':
@@ -134,14 +170,16 @@ def channels(names: list[str], on: np.ndarray, act: np.ndarray, lo: int, s: int,
         else:
             raise KeyError(n)
         cols.append(np.asarray(c, np.float32)[k:])
-    return np.stack(cols, axis=1) if cols else np.zeros((e - s, 0), np.float32)
+    return np.stack(cols, axis=1).astype(np.float32) if cols else np.zeros((e - s, 0), np.float32)
 
 
 def labels(v: dict, on: np.ndarray, act: np.ndarray, span: np.ndarray, has: np.ndarray, hi: int, s: int, e: int,
-           agent: int) -> dict:
+           agent: int, codes: dict | None = None) -> dict:
     """ Labels and masks of frames [s, e) for one mouse: 'vocal_y_<head>' int64 and 'vocal_m_<head>' bool, each
     (e - s,).  The label of frame t is about frame t + 1; hi is the session's end (exclusive), past which nothing
-    is scored.  A frame whose next frame starts a call without an emitter is not scored for the own-call heads. """
+    is scored.  A frame whose next frame starts a call without an emitter is not scored for the own-call heads.
+    codes: for content outputs, {code: (T, 3) the code of the call starting in each frame per mouse (and without an
+    emitter), 1-based, 0 = none}; a content head is scored where the mouse starts a call that has the code. """
     n = e - s
     nxt = np.arange(s + 1, e + 1)
     ok = (nxt < hi) & has[s:e]
@@ -149,7 +187,10 @@ def labels(v: dict, on: np.ndarray, act: np.ndarray, span: np.ndarray, has: np.n
     own_on, un_on = on[j, agent] > 0, on[j, 2] > 0
     out = {}
     for name, _, _ in head_layout(v):
-        if name == 'onset':
+        if name.startswith('c:'):
+            c = np.asarray(codes[name[2:]][j, agent], np.int64)
+            y, m = np.maximum(c - 1, 0), ok & ~un_on & own_on & (c > 0)
+        elif name == 'onset':
             y, m = own_on, ok & ~un_on
         elif name == 'dur':
             y, m = duration_class(np.maximum(span[j, agent], 1)), ok & ~un_on & own_on
@@ -184,6 +225,12 @@ class Part:
             act = np.concatenate([z['active'], z['active_un'][:, None]], axis=1).astype(bool)
             span = z['span'].astype(np.uint8)
             has = z['has_summary'].astype(bool)
+            need_c = [c['code'] for c in v['content']]
+            need_p = [heard(n)[0] for n in v['inputs'] if heard(n)]
+            missing = [k for k in [f'c_{c}' for c in need_c] + [f'p_{c}' for c in need_p] if k not in z.files]
+            assert not missing, f'{sidecar} has no {missing}: build it with content codes (vfvocal calls --qlvm)'
+            codes = {c: z[f'c_{c}'] for c in need_c}
+            prog = {c: z[f'p_{c}'] for c in need_p}
         T, Td = len(vid), len(frame_videoidx)
         assert Td in (T, 2 * T) and np.array_equal(np.asarray(frame_videoidx[:T], np.int64), vid), \
             f'{sidecar} does not match the dataset frames ({T} sidecar frames, {Td} dataset frames)'
@@ -217,9 +264,11 @@ class Part:
                     k = same[rng.integers(len(same))] if same else (i + 1) % len(starts)
                     src[a_:b_] = starts[k] + np.arange(n) % (ends[k] - starts[k])
             on, act, span, has = on[src], act[src], span[src], has[src]
+            codes, prog = {c: x[src] for c, x in codes.items()}, {c: x[src] for c, x in prog.items()}
         rep = Td // T
         self.T = T
         self.on, self.act, self.span, self.has = on, act, span, has
+        self.codes, self.prog = codes, prog
         self.run0, self.run1, self.sex, self.rep = run0, run1, sex, rep
         self.v = v
 
@@ -229,8 +278,8 @@ class Part:
         e = s + int(duration)
         assert e <= self.T, 'a window runs past the data file'
         x = channels(self.v['inputs'], self.on, self.act, int(self.run0[s]), s, e, int(agent),
-                     tuple(int(k) for k in self.sex[s]))
-        y = labels(self.v, self.on, self.act, self.span, self.has, int(self.run1[s]), s, e, int(agent))
+                     tuple(int(k) for k in self.sex[s]), self.prog)
+        y = labels(self.v, self.on, self.act, self.span, self.has, int(self.run1[s]), s, e, int(agent), self.codes)
         return x, y
 
 
@@ -250,7 +299,7 @@ class VocalDataset(torch.utils.data.Dataset):
             self.vparts.append(Part(p.frame_videoidx, os.path.join(self.v['sidecar_dir'], f'{name}_usv.npz'),
                                     os.path.join(config.get('datadir', ''), f'{name}_sessions.csv'), self.v))
         idx, szs = base.get_input_shapes()
-        self.n_in = len(self.v['inputs'])
+        self.n_in = n_channels(self.v)
         self.d_input = base.d_input + self.n_in
         self.input_idx, self.input_szs = type(idx)(idx), type(szs)(szs)
         if self.n_in:
@@ -303,10 +352,11 @@ def wrap(dataset, stems: list[str], config: dict):
 def criterion(example: dict, logits: torch.Tensor, v: dict) -> tuple[torch.Tensor, dict]:
     """ The vocal loss of a batch and its parts.
 
-    Each head is a cross-entropy summed over its scored frames.  The total is their sum divided by the scored
-    frames of the first head and multiplied by the batch's used frames: per frame, the negative log-likelihood of
-    the mouse's next-frame call (onset, and its duration where one starts), on the pose loss's scale.  Returns
-    (loss, {head: (sum of nats, frames scored)}). """
+    Each head is a cross-entropy summed over its scored frames.  The loss is the sum of the heads of the call's
+    coding and of the auxiliary outputs, divided by the scored frames of the first head and multiplied by the
+    batch's used frames: per frame, the negative log-likelihood of the mouse's next-frame call (onset, and its
+    duration where one starts), on the pose loss's scale.  The content heads ('c:<code>') are not in it: see
+    content_loss.  Returns (loss, {head: (sum of nats, frames scored)}), the content heads included in the dict. """
     use = example.get('useoutputmask')
     n_used = int(use.sum()) if use is not None else int(np.prod(logits.shape[:2]))
     total = logits.new_zeros(())
@@ -319,11 +369,23 @@ def criterion(example: dict, logits: torch.Tensor, v: dict) -> tuple[torch.Tenso
         n = int(m.sum())
         s = torch.nn.functional.cross_entropy(logits[..., i:i + k][m], y[m], reduction='sum') if n else \
             logits.new_zeros(())
-        parts[name] = (s.detach(), n)
+        parts[name] = (s, n)
         if n_ref is None:
             n_ref = max(n, 1)
-        total = total + s
+        if not name.startswith('c:'):
+            total = total + s
+    parts['_scale'] = n_used / (n_ref or 1)
     return total / (n_ref or 1) * n_used, parts
+
+
+def content_loss(parts: dict, v: dict) -> torch.Tensor | float:
+    """ The content outputs' loss of a batch, from criterion's parts: each content head's summed cross-entropy times
+    its own weight, on the same per-frame scale as criterion's loss (so a weight is comparable with `weight`).
+    To be added to the training loss as it is. """
+    total = 0.
+    for c in v['content']:
+        total = total + c['weight'] * parts[f"c:{c['code']}"][0] * parts['_scale']
+    return total
 
 
 def load_weights(model: torch.nn.Module, path: str, device) -> None:
@@ -356,3 +418,14 @@ def sample(logits: np.ndarray, v: dict, rng: np.random.Generator, temperature: f
         return True, 1
     i, k = lay['dur']
     return True, duration_frames(draw(logits[i:i + k]), rng)
+
+
+def sample_content(logits: np.ndarray, v: dict, rng: np.random.Generator, temperature: float = 1.0) -> dict:
+    """ The content of a call that starts, drawn from the head's logits of one frame: {code: class, 1-based}. """
+    out = {}
+    for name, i, k in head_layout(v):
+        if name.startswith('c:'):
+            z = np.asarray(logits[i:i + k], np.float64) / temperature
+            p = np.exp(z - z.max())
+            out[name[2:]] = int(rng.choice(k, p=p / p.sum())) + 1
+    return out

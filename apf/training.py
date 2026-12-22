@@ -453,8 +453,9 @@ def train(
                         example, pred, weight_discrete=weight_discrete, extraout=True
                     )
                     if vocal_spec is not None:
-                        loss_vocal, _ = apf_vocal.criterion(example, pred['vocal'], vocal_spec)
-                        loss = loss + vocal_spec['weight'] * loss_vocal
+                        loss_vocal, vocal_parts = apf_vocal.criterion(example, pred['vocal'], vocal_spec)
+                        loss = loss + vocal_spec['weight'] * loss_vocal \
+                            + apf_vocal.content_loss(vocal_parts, vocal_spec)
                     if not distributed.all_true(torch.isfinite(loss)):
                         nonfinite_reason = 'loss'
                     else:
