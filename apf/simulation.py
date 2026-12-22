@@ -52,6 +52,7 @@ def simulate(
     wall_mode: str = 'project',
     wall_tries: int = 10,
     wall_stats: dict | None = None,
+    vocal=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """ Simulates an agent given model and some initialization.
 
@@ -88,6 +89,11 @@ def simulate(
         wall_stats: if a dict, filled with counts: 'frames' (agent-frames simulated), 'violations' (agent-frames whose
             first draw passed the wall), 'resampled_ok' (fixed by a redraw), 'projected' (moved back).
 
+    vocal: labmouse models with calls (apf.vocal): an apf.vocal.Sim for this rollout.  Its channels are appended
+            to the model input (real calls during the burn-in), every simulated agent's next-frame call is sampled
+            from the model's vocal head and fed back; the Sim lists the sampled calls afterwards.  None (default):
+            a model without calls.
+
     Returns:
         gt_track: ground truth 2d track at each frame. Used for first burn_in frames.
         pred_track: 2d track at each frame based on open loop simulation.
@@ -122,9 +128,13 @@ def simulate(
 
     # Initialize model input
     device = next(model.parameters()).device
-    model_input = torch.zeros((n_sim_agents, track_len, gt_input.shape[-1]))
+    d_pose_in = gt_input.shape[-1]
+    model_input = torch.zeros((n_sim_agents, track_len, d_pose_in + (vocal.n_in if vocal is not None else 0)))
     curr_frame = burn_in
-    model_input[:, :curr_frame, :] = torch.from_numpy(gt_input[:, :curr_frame])
+    model_input[:, :curr_frame, :d_pose_in] = torch.from_numpy(gt_input[:, :curr_frame])
+    if vocal is not None:
+        model_input[:, :curr_frame, d_pose_in:] = torch.from_numpy(
+            vocal.start(start_frame, track_len, burn_in, agent_ids))
     model_input = model_input.to(device)
 
     # Initialize tracks (set the future to nan for all agents to be simulated)
@@ -163,6 +173,9 @@ def simulate(
         if return_hidden:
             for layer_id, out in enumerate(pred['hidden']):
                 transformed_cache[layer_id, agent_ids, start_frame+curr_frame-1, :] = out[:, -1]
+
+        # the calls of curr_frame are sampled from this first prediction (a wall resample redraws the movement only)
+        vocal_logits = pred['vocal'][:, -1].float().cpu().numpy() if vocal is not None and 'vocal' in pred else None
 
         def _advance(pred):
             """ pred -> (velocity (A, 2, F), new_pose (A, F), keypoints), for curr_frame; None on a NaN pose. """
@@ -292,6 +305,9 @@ def simulate(
         inputs_proc = {k: (v.array if isinstance(v, Data) else v) for k, v in inputs_proc.items()}
         curr_in = np.concatenate(list(inputs_proc.values()), axis=-1)
 
-        model_input[:, curr_frame, :] = torch.from_numpy(curr_in[:, 0, :].astype(np.float32)).to(device)
+        curr_in = curr_in[:, 0, :].astype(np.float32)
+        if vocal is not None:
+            curr_in = np.concatenate([curr_in, vocal.step(curr_frame, vocal_logits)], axis=-1)
+        model_input[:, curr_frame, :] = torch.from_numpy(curr_in).to(device)
 
     return gt_track, pred_track

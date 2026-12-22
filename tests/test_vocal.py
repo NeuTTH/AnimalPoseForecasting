@@ -447,6 +447,91 @@ def test_dataset_and_training_loop_with_a_content_head_and_the_heard_type():
         assert vocal.sample_content(z, vocal.spec(cfg), np.random.default_rng(0)) == {'type': 2}
 
 
+def _sim_part(tmp, inputs, coding='state3', content=None, no_unassigned=True):
+    """A Part over the test sidecar; without calls that have no emitter unless asked (a rollout drops their future)."""
+    on, act, span, vid = write_sidecar(tmp)
+    v = vocal.spec({'vocal': {'sidecar_dir': tmp, 'inputs': inputs, 'coding': coding, 'content': content or []}})
+    part = vocal.Part(vid, os.path.join(tmp, 'file_usv.npz'), os.path.join(tmp, 'file_sessions.csv'), v)
+    if no_unassigned:
+        part.on[:, 2], part.act[:, 2] = 0, False
+    return part, v
+
+
+def _onehot(k, n):
+    z = np.full(n, -30.)
+    z[int(k)] = 30.
+    return z
+
+
+def test_rollout_fed_the_real_next_states_reproduces_the_real_channels_and_calls():
+    with tempfile.TemporaryDirectory() as tmp:
+        names = ['onset', 'active', 'own_onset', 'own_active', 'since', 'trace15', 'sex_own', 'sex_partner']
+        part, v = _sim_part(tmp, names)
+        s, W, burn = 10, 180, 30
+        real = [part.chunk(s, W, a) for a in (0, 1)]
+        sim = vocal.Sim(part, seed=0)
+        x0 = sim.start(s, W, burn, [0, 1])
+        assert x0.shape == (2, burn, len(names))
+        got = [x0]
+        for cf in range(burn, W):                                 # the label of frame cf - 1 is about frame cf
+            z = np.stack([_onehot(real[a][1]['vocal_y_state'][cf - 1], 3) for a in (0, 1)])
+            got.append(sim.step(cf, z)[:, None])
+        got = np.concatenate(got, axis=1)
+        for a in (0, 1):
+            assert np.allclose(got[a], real[a][0], atol=1e-6)
+        calls = np.array(sim.calls)
+        for a in (0, 1):
+            f = np.flatnonzero(part.on[s + burn:s + W, a]) + s + burn
+            mine = calls[calls[:, 0] == a]
+            assert np.array_equal(mine[:, 1], f) and len(f) > 0
+            whole = f + part.span[f, a] <= s + W
+            assert np.array_equal(mine[whole, 2], part.span[f, a][whole])
+        assert sim.orphans == 0
+
+
+def test_rollout_keeps_a_replayed_mouse_calls_and_drops_calls_without_an_emitter():
+    with tempfile.TemporaryDirectory() as tmp:
+        part, v = _sim_part(tmp, ['onset', 'active'], coding=None, no_unassigned=False)
+        s, W, burn = 10, 180, 30
+        sim = vocal.Sim(part)
+        x = np.concatenate([sim.start(s, W, burn, [0])] + [sim.step(cf, None)[:, None] for cf in range(burn, W)], 1)[0]
+        fut = np.arange(s + burn, s + W)
+        running = np.zeros((len(part.on), 3), bool)               # real calls still in progress at the burn-in's end
+        for a in range(3):
+            f = s + burn
+            while part.act[f, a] and part.act[f - 1, a] and not part.on[f, a]:
+                running[f, a] = True
+                f += 1
+        assert np.array_equal(x[:burn, 0], part.on[s:s + burn].any(1))        # the burn-in: every real call
+        assert np.array_equal(x[burn:, 0], part.on[fut, 1] > 0)               # then the replayed mouse's only
+        assert np.array_equal(x[burn:, 1], part.act[fut, 1] | running[fut].any(1))
+        assert part.on[fut, 0].any() and part.on[fut, 2].any() and part.on[fut, 1].any()
+        assert sim.calls == []
+
+
+def test_rollout_samples_content_and_both_mice_hear_it():
+    with tempfile.TemporaryDirectory() as tmp:
+        part, v = _sim_part(tmp, ['onset', 'active', 'heard:type:3'], content=[{'code': 'type', 'classes': 3}])
+        s, W, burn = 10, 180, 30
+        real = [part.chunk(s, W, a) for a in (0, 1)]
+        sim = vocal.Sim(part, seed=0)
+        got = [sim.start(s, W, burn, [0, 1])]
+        for cf in range(burn, W):
+            z = np.stack([np.concatenate([_onehot(real[a][1]['vocal_y_state'][cf - 1], 3),
+                                          _onehot(real[a][1]['vocal_y_c:type'][cf - 1], 3)]) for a in (0, 1)])
+            got.append(sim.step(cf, z)[:, None])
+        got = np.concatenate(got, axis=1)
+        calls, codes = np.array(sim.calls), np.array(sim.content['type'])
+        assert len(codes) == len(calls) > 0
+        real_code = part.codes['type'][calls[:, 1], calls[:, 0]]
+        has = real_code > 0                                       # a call without a code is given class 1 here
+        assert has.any() and np.array_equal(codes[has], real_code[has]) and (codes[~has] == 1).all()
+        assert np.array_equal(got[0], got[1])                     # presence and the heard code: the same for both
+        fut = np.arange(s + burn, s + W)
+        coded = (part.prog['type'][fut] > 0) & part.act[fut, :2].any(1)   # frames inside a mouse's call that has a code
+        assert coded.any() and np.allclose(got[0][burn:][coded], real[0][0][burn:][coded])
+
+
 def test_sampling_follows_the_logits():
     v = vocal.spec({'vocal': {'sidecar_dir': 'x'}})
     rng = np.random.default_rng(0)

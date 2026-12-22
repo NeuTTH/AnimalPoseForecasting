@@ -24,6 +24,9 @@ A channel 'heard:<code>:<classes>' in `inputs` is the code of the call in progre
 p_<code>), one-hot, whoever calls: `classes` columns, all 0 when no call is in progress or it has no code.
 
 Time: input frame t carries the calls of frame t; the labels at t are about frame t + 1, as the movement labels.
+
+Closed-loop rollouts (apf.simulation.simulate(vocal=Sim(part))): the calls are real during the burn-in, then each
+simulated mouse's next-frame call is sampled from the vocal head and fed back to both mice's inputs (Sim).
 """
 from __future__ import annotations
 
@@ -337,6 +340,102 @@ class VocalDataset(torch.utils.data.Dataset):
         if name in ('base', 'v', 'vparts') or name.startswith('__'):
             raise AttributeError(name)
         return getattr(self.base, name)
+
+
+class Sim:
+    """ The calls of one closed-loop rollout (apf.simulation.simulate(vocal=Sim(...))).
+
+    The burn-in has the real calls.  From then on every simulated mouse's next-frame call is sampled from the
+    model's vocal head, and what is sampled fills the call inputs of both mice.  A mouse that is not simulated (a
+    replayed partner) keeps its real calls; calls without an emitter stop at the end of the burn-in (a call in
+    progress there runs to its real end).  With coding null nothing is sampled: the inputs carry the replayed
+    mice's calls only.  One Sim per rollout: `calls` then lists every sampled call as [agent, onset, frames spanned]
+    (onset: frame of the data file), `content[code]` its sampled content codes (1-based) in the same order. """
+
+    def __init__(self, part: Part, seed: int = 0, temperature: float = 1.0):
+        self.part, self.v = part, part.v
+        self.rng = np.random.default_rng(seed)
+        self.temperature = float(temperature)
+        self.n_in = n_channels(self.v)
+        self.ccodes = [c['code'] for c in self.v['content']]
+        self.hcodes = [heard(n)[0] for n in self.v['inputs'] if heard(n)]
+        self.calls, self.content, self.orphans = [], {c: [] for c in self.ccodes}, 0
+
+    def start(self, start_frame: int, track_len: int, burn_in: int, agent_ids) -> np.ndarray:
+        """ Sets the rollout up; returns the burn-in's input channels, (len(agent_ids), burn_in, n_in). """
+        p = self.part
+        s = int(start_frame) % p.T
+        assert s + track_len <= p.T, 'a rollout runs past the data file'
+        self.s, self.agents = s, [int(a) for a in agent_ids]
+        self.off = max(int(p.run0[s]), s - LOOK)
+        self.lo = int(p.run0[s]) - self.off
+        self.sex = tuple(int(k) for k in p.sex[s])
+        e, b0 = s + track_len, s + burn_in - self.off
+        self.on, self.act = p.on[self.off:e].copy(), p.act[self.off:e].copy()
+        self.prog = {c: p.prog[c][self.off:e].copy() for c in self.hcodes}
+        cleared = self.agents + [2]                                # the future of these is unknown
+        keep = np.zeros(e - self.off, bool)                        # frames whose real call in progress stays
+        for a in range(3):
+            if a not in cleared:
+                keep[b0:] |= self.act[b0:, a]
+                continue
+            self.on[b0:, a] = 0
+            self.act[b0:, a] = False
+            f = s + burn_in                                        # a real call still running goes on
+            while f < e and p.act[f, a] and p.act[f - 1, a] and not p.on[f, a]:
+                self.act[f - self.off, a] = True
+                keep[f - self.off] = True
+                f += 1
+        for c in self.hcodes:                                      # ... and is heard as what it was
+            self.prog[c][b0:] = np.where(keep[b0:], self.prog[c][b0:], 0)
+        self.last, self.cur = {}, {}
+        return np.stack([channels(self.v['inputs'], self.on, self.act, self.lo, s - self.off, b0, a, self.sex,
+                                  self.prog) for a in self.agents])
+
+    def step(self, curr_frame: int, logits: np.ndarray | None) -> np.ndarray:
+        """ Samples the simulated mice's calls of frame curr_frame (counted from the rollout's start) from the vocal
+        head's logits of the frame before, (len(agent_ids), n_logits), and returns that frame's input channels,
+        (len(agent_ids), n_in). logits None: nothing is sampled. """
+        v, f = self.v, self.s + int(curr_frame)
+        g = f - self.off
+        if v['coding'] is not None and logits is not None:
+            for q, a in enumerate(self.agents):
+                starts_call, span = sample(logits[q], v, self.rng, self.temperature)
+                if v['coding'] == 'state3':
+                    running = bool(self.act[g - 1, a])
+                    is_on, is_act = False, False
+                    if span == 1:
+                        self.calls.append([a, f, 1])
+                        self.last[a] = len(self.calls) - 1
+                        is_on = is_act = True
+                    elif span == 2 and running:                    # a "continues" with no call running is silence
+                        j = self.last.get(a)
+                        if j is not None and self.calls[j][1] + self.calls[j][2] == f:
+                            self.calls[j][2] += 1                  # a sampled call goes on; a real one is not listed
+                        is_act = True
+                    self.orphans += int(span == 2 and not is_act)
+                    if is_on:
+                        self.on[g, a] = 1
+                    if is_act:
+                        self.act[g, a] = True
+                    frames = slice(g, g + 1) if is_act else None
+                else:
+                    is_on = starts_call
+                    if is_on:
+                        self.on[g, a] = 1
+                        self.act[g:g + span, a] = True
+                        self.calls.append([a, f, span])
+                    frames = slice(g, g + span) if is_on else None
+                if is_on and self.ccodes:                          # what the call is
+                    drawn = sample_content(logits[q], v, self.rng, self.temperature)
+                    for c in self.ccodes:
+                        self.content[c].append(drawn[c])
+                    self.cur[a] = drawn
+                if frames is not None and a in self.cur:           # both mice hear it while it lasts
+                    for c in self.hcodes:
+                        self.prog[c][frames] = self.cur[a].get(c, 0)
+        return np.concatenate([channels(v['inputs'], self.on, self.act, self.lo, g, g + 1, a, self.sex, self.prog)
+                               for a in self.agents])
 
 
 def wrap(dataset, stems: list[str], config: dict):
