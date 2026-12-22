@@ -509,6 +509,26 @@ def test_rollout_keeps_a_replayed_mouse_calls_and_drops_calls_without_an_emitter
         assert sim.calls == []
 
 
+def test_a_swapped_partner_brings_its_own_calls_content_and_sex():
+    with tempfile.TemporaryDirectory() as tmp:
+        names = ['onset', 'active', 'heard:type:3', 'sex_own', 'sex_partner']
+        part, v = _sim_part(tmp, names, coding=None, no_unassigned=False)
+        s, d0, W, burn = 10, 210, 180, 30                         # the donor window is in the other session
+        sim = vocal.Sim(part, donor={0: d0})                      # mouse 1 is simulated, mouse 0 swapped
+        x = np.concatenate([sim.start(s, W, burn, [1])] + [sim.step(cf, None)[:, None] for cf in range(burn, W)], 1)[0]
+        own = vocal.Sim(part)
+        y = np.concatenate([own.start(s, W, burn, [1])] + [own.step(cf, None)[:, None] for cf in range(burn, W)], 1)[0]
+        assert np.array_equal(x[:burn], y[:burn])                 # the burn-in is the window's own
+        fut, don = np.arange(s + burn, s + W), np.arange(d0 + burn, d0 + W)
+        assert np.array_equal(x[burn:, 0], part.on[don, 0] > 0)   # then the donor mouse's onsets, not the partner's
+        assert part.on[don, 0].any() and not np.array_equal(part.on[don, 0], part.on[fut, 0])
+        heard = x[burn:, 2:5].argmax(1) + x[burn:, 2:5].any(1)    # 0 = none, else the class
+        assert part.act[don, 0].any() and np.array_equal(heard[part.act[don, 0]], part.prog['type'][don][part.act[don, 0]])
+        assert part.sex[s, 0] == 1 and part.sex[d0, 0] == 0       # a male partner swapped for a female
+        assert (x[:burn, 6] == 1).all() and (x[burn:, 6] == 0).all()          # sex_partner follows the swap
+        assert (x[:, 5] == part.sex[s, 1]).all()                              # sex_own does not change
+
+
 def test_rollout_samples_content_and_both_mice_hear_it():
     with tempfile.TemporaryDirectory() as tmp:
         part, v = _sim_part(tmp, ['onset', 'active', 'heard:type:3'], content=[{'code': 'type', 'classes': 3}])

@@ -349,11 +349,14 @@ class Sim:
     model's vocal head, and what is sampled fills the call inputs of both mice.  A mouse that is not simulated (a
     replayed partner) keeps its real calls; calls without an emitter stop at the end of the burn-in (a call in
     progress there runs to its real end).  With coding null nothing is sampled: the inputs carry the replayed
-    mice's calls only.  One Sim per rollout: `calls` then lists every sampled call as [agent, onset, frames spanned]
+    mice's calls only.  donor: {agent: start frame of another window}, for a replayed mouse whose track is swapped
+    for the same slot of that window from the end of the burn-in on (a partner swap): it then brings that window's
+    calls, their content and its sex with it.  One Sim per rollout: `calls` then lists every sampled call as [agent, onset, frames spanned]
     (onset: frame of the data file), `content[code]` its sampled content codes (1-based) in the same order. """
 
-    def __init__(self, part: Part, seed: int = 0, temperature: float = 1.0):
+    def __init__(self, part: Part, seed: int = 0, temperature: float = 1.0, donor: dict | None = None):
         self.part, self.v = part, part.v
+        self.donor = {int(a): int(d) for a, d in (donor or {}).items()}
         self.rng = np.random.default_rng(seed)
         self.temperature = float(temperature)
         self.n_in = n_channels(self.v)
@@ -373,7 +376,8 @@ class Sim:
         e, b0 = s + track_len, s + burn_in - self.off
         self.on, self.act = p.on[self.off:e].copy(), p.act[self.off:e].copy()
         self.prog = {c: p.prog[c][self.off:e].copy() for c in self.hcodes}
-        cleared = self.agents + [2]                                # the future of these is unknown
+        assert not set(self.donor) & set(self.agents), 'a simulated mouse cannot be swapped'
+        cleared = self.agents + [2] + list(self.donor)             # the future of these is not this window's
         keep = np.zeros(e - self.off, bool)                        # frames whose real call in progress stays
         for a in range(3):
             if a not in cleared:
@@ -388,6 +392,16 @@ class Sim:
                 f += 1
         for c in self.hcodes:                                      # ... and is heard as what it was
             self.prog[c][b0:] = np.where(keep[b0:], self.prog[c][b0:], 0)
+        sex = list(self.sex)
+        for a, d0 in self.donor.items():                           # a swapped mouse: the other window's calls and sex
+            d0 = d0 % p.T
+            src = slice(d0 + burn_in, d0 + track_len)
+            assert d0 + track_len <= p.T, 'the donor window runs past the data file'
+            self.on[b0:, a], self.act[b0:, a] = p.on[src, a], self.act[b0:, a] | p.act[src, a]
+            for c in self.hcodes:
+                self.prog[c][b0:] = np.where(p.act[src, a], p.prog[c][src], self.prog[c][b0:])
+            sex[a] = int(p.sex[d0, a])
+        self.sex_sim = tuple(sex)                                  # the sexes from the end of the burn-in on
         self.last, self.cur = {}, {}
         return np.stack([channels(self.v['inputs'], self.on, self.act, self.lo, s - self.off, b0, a, self.sex,
                                   self.prog) for a in self.agents])
@@ -434,7 +448,7 @@ class Sim:
                 if frames is not None and a in self.cur:           # both mice hear it while it lasts
                     for c in self.hcodes:
                         self.prog[c][frames] = self.cur[a].get(c, 0)
-        return np.concatenate([channels(v['inputs'], self.on, self.act, self.lo, g, g + 1, a, self.sex, self.prog)
+        return np.concatenate([channels(v['inputs'], self.on, self.act, self.lo, g, g + 1, a, self.sex_sim, self.prog)
                                for a in self.agents])
 
 
