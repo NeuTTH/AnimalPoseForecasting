@@ -192,6 +192,8 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     train_args['start_epoch'] = res['epoch']
     train_args['savefilestr'] = os.path.join(out_model_dir_path, run_name)
     train_args['input_noise'] = input_noise_from_config(config, train_dataset)
+    if config.get('lookahead') and restartmodelfile_maybe is not None:
+        train_args['lookahead_restart'] = restartmodelfile_maybe
     if train_args['input_noise'] is not None:
         LOG.info(f"Training input noise: {train_args['input_noise']}")
     train(**train_args)
@@ -267,6 +269,11 @@ def main():
     # saved with the models, via model.config
     res['config']['code_version'] = version
     res['val_dataset'] = restrict_val_sessions(res['config'], res['val_dataset'])
+    if res['config'].get('lookahead'):
+        # labmouse: training-only look-ahead targets, computed from the poses the datasets hold
+        from mousellm.lookahead import LookaheadDataset
+        for k in ('train_dataset', 'val_dataset'):
+            res[k] = LookaheadDataset(res[k], res['config']['lookahead'])
     gpu_count = args.gpus if args.gpus is not None else torch.cuda.device_count()
     LOG.info(f'Training on {gpu_count} GPU(s), with an effective batch size of '
              f'{gpu_count * res["config"]["batch_size"]}')

@@ -257,6 +257,8 @@ def train(
         metrics_file: str | None = None,
         loss_weight_discrete: float | None = None,
         hard_discrete_targets: bool = False,
+        lookahead: dict | None = None,
+        lookahead_restart: str | None = None,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
 
@@ -311,6 +313,9 @@ def train(
         loss_weight_discrete: labmouse (speed hill-climb). The weight of the discrete outputs' cross-entropy in the
             loss, (1 - w) * continuous L1 + w * discrete CE, in training and validation. None (default): the share
             of discrete outputs, d_output_discrete / d_output, as before.
+        lookahead: labmouse. None, or the training-only look-ahead targets (mousellm.lookahead; the dataloaders' datasets
+            must be LookaheadDatasets). One process only.
+        lookahead_restart: the model file training restarts from, whose look-ahead head lies beside it.
         hard_discrete_targets: labmouse (speed hill-climb). If True, the training targets of the discrete outputs
             are one-hot at the bin with the most weight instead of the two-hot targets the dataset stores
             (discretize_labels soften_to_ends); validation keeps the stored targets. Defaults to False.
@@ -417,6 +422,15 @@ def train(
     if hard_discrete_targets:
         LOG.info('hard_discrete_targets: training targets of the discrete outputs are one-hot (the bin with the most '
                  'weight); validation keeps the soft targets')
+    ahead = None
+    if lookahead:
+        from mousellm.lookahead import Lookahead
+        assert distributed.world_size() == 1 and not use_compile and not model.input_gt_for_training, \
+            'look-ahead targets: one process, no torch.compile, no ground-truth decoder'
+        ahead = Lookahead(lookahead, model.d_model, device, optimizer_args, num_training_steps)
+        if lookahead_restart:
+            ahead.load(lookahead_restart)
+        LOG.info(f'Look-ahead targets {ahead.names}, weight {ahead.weight}, up to {ahead.k} bins')
     progress_bar = tqdm.tqdm(range(num_training_steps), file=sys.stdout, disable=not is_rank0)
     best_model = model
     best_epoch = None
@@ -439,6 +453,7 @@ def train(
             tr_loss_discrete = torch.tensor(0.0).to(device)
             tr_loss_continuous = torch.tensor(0.0).to(device)
 
+            tr_ahead = []
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
 
@@ -450,6 +465,8 @@ def train(
                     if model.input_gt_for_training:
                         pred = train_model(train_input, mask=train_src_mask,
                                            is_causal=is_causal, gt=example['labels_discrete'].to(device=device))
+                    elif ahead is not None:
+                        pred = ahead.forward(model, lambda: train_model(train_input, mask=train_src_mask, is_causal=is_causal))
                     else:
                         pred = train_model(train_input, mask=train_src_mask, is_causal=is_causal)
                 # compute the loss in float32
@@ -468,10 +485,14 @@ def train(
                     loss, loss_discrete, loss_continuous = criterion(
                         tgt, pred, weight_discrete=weight_discrete, extraout=True
                     )
-                    if not distributed.all_true(torch.isfinite(loss)):
+                    total = loss
+                    if ahead is not None:
+                        loss_ahead, each = ahead.loss(example['lookahead'])
+                        total = loss + ahead.weight * example['useoutputmask'].sum().to(loss.device) * loss_ahead
+                    if not distributed.all_true(torch.isfinite(total)):
                         nonfinite_reason = 'loss'
                     else:
-                        loss.backward()
+                        total.backward()
                         # gradient clipping; a non-finite norm would turn all gradients (and then weights) into nans.
                         # The gradients are averaged over the processes by now, so the norm is the same in all.
                         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
@@ -489,6 +510,8 @@ def train(
                     if nonfinite_reason == 'loss':
                         del loss, loss_discrete, loss_continuous
                     model.zero_grad()
+                    if ahead is not None:
+                        ahead.step(False, max_grad_norm)
                     # keep the learning rate schedule aligned with the step count
                     lr_scheduler.step()
                     if n_nonfinite_steps > max_nonfinite_steps:
@@ -507,6 +530,9 @@ def train(
                 optimizer.step()
                 lr_scheduler.step()
                 model.zero_grad()
+                if ahead is not None:
+                    ahead.step(True, max_grad_norm)
+                    tr_ahead.append(each)
                 agent_frames += int(train_input.shape[0]) * int(train_input.shape[1])
                 n_steps += 1
 
@@ -542,6 +568,14 @@ def train(
                                        autocast_dtype=autocast_dtype, input_gt=model.input_gt_for_training)
                 last_val_loss = loss_epoch['val'][epoch].item()
 
+            ahead_row = {}
+            if ahead is not None:
+                each = torch.stack(tr_ahead).nanmean(0).tolist() if tr_ahead else []
+                ahead_row = {'lookahead_train': dict(zip(ahead.names, each))}
+                if do_val:
+                    ahead_row['lookahead_val'] = ahead.evaluate(model, val_dataloader, train_src_mask, device,
+                                                                autocast_dtype if use_autocast else None)
+
             if end_epoch_hook is not None and is_rank0:
                 end_epoch_hook(model=model, epoch=epoch, loss_epoch=loss_epoch)
 
@@ -559,6 +593,8 @@ def train(
                             lr_optimizer=optimizer,
                             scheduler=lr_scheduler,
                             loss=loss_epoch)
+                if ahead is not None:
+                    ahead.save(savefile)
                 saved = savefile
 
             if metrics_file is not None:
@@ -575,7 +611,7 @@ def train(
                         'val_loss_discrete': loss_epoch['val_discrete'][epoch].item() if do_val else None,
                         'val_loss_continuous': loss_epoch['val_continuous'][epoch].item() if do_val else None,
                         'best_val_loss': stopper.best, 'vals_since_best': stopper.since_best,
-                        'saved': saved, 'early_stop': bool(stop), 'elapsed_s': round(time.time() - t_start, 1)})
+                        'saved': saved, 'early_stop': bool(stop), 'elapsed_s': round(time.time() - t_start, 1), **ahead_row})
             if stop:
                 LOG.info(f'Early stop after epoch {epoch + 1}: {stopper.since_best} validations without a new '
                          f'lowest validation loss ({stopper.best:.5g})')
