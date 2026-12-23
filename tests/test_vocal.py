@@ -552,6 +552,28 @@ def test_rollout_samples_content_and_both_mice_hear_it():
         assert coded.any() and np.allclose(got[0][burn:][coded], real[0][0][burn:][coded])
 
 
+def test_call_only_baseline_sees_no_pose_and_learns_only_calls():
+    with tempfile.TemporaryDirectory() as tmp:
+        on, act, span, vid = write_sidecar(tmp)
+        base = {'sidecar_dir': tmp, 'inputs': ['onset', 'active', 'sex_own'], 'coding': 'state3'}
+        cfg = {'vocal': dict(base, pose_inputs=False, pose_weight=0.), 'datadir': tmp}
+        v = vocal.spec(cfg)
+        assert v['pose_inputs'] is False and v['pose_weight'] == 0. and vocal.spec({'vocal': base})['pose_weight'] == 1.
+
+        class Moving(FakeDataset):                                # a dataset whose pose inputs are not zero
+            def __getitem__(self, i):
+                item = super().__getitem__(i)
+                item['input'] = item['input'] + 1.
+                return item
+        blind = vocal.VocalDataset(Moving(vid, flip=False), ['file.npz'], cfg)
+        seen = vocal.VocalDataset(Moving(vid, flip=False), ['file.npz'], {'vocal': base, 'datadir': tmp})
+        a, b = blind[3], seen[3]
+        d = blind.base.d_input
+        assert (a['input'][:, :d] == 0).all() and np.abs(b['input'][:, :d]).sum() > 0      # no pose inputs
+        assert np.array_equal(a['input'][:, d:], b['input'][:, d:])                        # the same call inputs
+        assert np.array_equal(a['vocal_y_state'], b['vocal_y_state'])
+
+
 def test_sampling_follows_the_logits():
     v = vocal.spec({'vocal': {'sidecar_dir': 'x'}})
     rng = np.random.default_rng(0)

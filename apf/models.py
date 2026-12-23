@@ -1487,7 +1487,7 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
                 from apf import vocal
                 loss_vocal_curr, vocal_parts = vocal.criterion(example, pred['vocal'], vocal_spec)
                 loss_vocal += loss_vocal_curr
-                loss_curr = loss_curr + vocal_spec['weight'] * loss_vocal_curr \
+                loss_curr = vocal_spec['pose_weight'] * loss_curr + vocal_spec['weight'] * loss_vocal_curr \
                     + vocal.content_loss(vocal_parts, vocal_spec)
             nmask += example['useoutputmask'].sum().detach()
             all_loss[i] = loss_curr

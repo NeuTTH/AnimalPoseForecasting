@@ -20,6 +20,9 @@ config['vocal'] (absent or null: no calls anywhere):
                   point, squeak, loud4); `classes` its number of classes; `weight` (0.2) the weight of its
                   cross-entropy beside the pose loss, apart from `weight`. Scored only at onsets whose call has
                   the code.                                                                        []
+    pose_inputs   false: every other input group (movement, pose, senses) is zero in every frame, so the model
+                  sees the call inputs only: a call-only sequence model (the baseline without pose)   true
+    pose_weight   weight of the pose loss in training (0 with pose_inputs false: only calls are learned)   1.0
 A channel 'heard:<code>:<classes>' in `inputs` is the code of the call in progress in the pair (the sidecar's
 p_<code>), one-hot, whoever calls: `classes` columns, all 0 when no call is in progress or it has no code.
 
@@ -49,7 +52,7 @@ CHANNELS = ['onset', 'active',                 # a call of the pair starts / is 
 DUR_EDGES = np.array([1, 2, 3, 4, 7])          # frames spanned -> class: 1, 2, 3, 4-6, >= 7
 HEADS = {'onset': 2, 'dur': len(DUR_EDGES), 'state': 3, 'pair': 2, 'soon15': 2, 'soon60': 2}
 DEFAULTS = {'inputs': ['onset', 'active'], 'coding': 'onset+dur', 'aux': [], 'weight': 1.0, 'shuffle': None,
-            'zero_init': True, 'content': []}
+            'zero_init': True, 'content': [], 'pose_inputs': True, 'pose_weight': 1.0}
 
 
 def heard(name: str) -> tuple[str, int] | None:
@@ -77,6 +80,8 @@ def spec(config: dict | None) -> dict | None:
     assert out['coding'] in ('onset+dur', 'onset', 'state3', None), f"unknown vocal coding {out['coding']}"
     assert all(a in ('pair', 'soon15', 'soon60') for a in out['aux']), f"unknown vocal aux outputs {out['aux']}"
     assert out['shuffle'] in (None, 'transplant', 'half'), f"unknown vocal shuffle {out['shuffle']}"
+    out['pose_inputs'], out['pose_weight'] = bool(out['pose_inputs']), float(out['pose_weight'])
+    assert out['pose_weight'] >= 0, 'pose_weight must not be negative'
     content = []
     for c in out['content'] or []:
         assert set(c) <= {'code', 'classes', 'weight'} and 'code' in c and int(c.get('classes', 0)) > 1, \
@@ -324,6 +329,8 @@ class VocalDataset(torch.utils.data.Dataset):
             k, item = 0, b[idx]
         md = item['metadata']
         x, y = self.vparts[k].chunk(md['start_frame'], md['duration'], md['agent_id'])
+        if not self.v['pose_inputs']:                          # the call-only baseline: no movement, pose or senses
+            item['input'] = np.zeros_like(np.asarray(item['input'], np.float32))
         if self.n_in:
             item['input'] = np.concatenate([np.asarray(item['input'], np.float32), x], axis=-1)
         item.update(y)
