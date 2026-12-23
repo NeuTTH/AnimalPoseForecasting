@@ -572,6 +572,14 @@ def test_call_only_baseline_sees_no_pose_and_learns_only_calls():
         assert (a['input'][:, :d] == 0).all() and np.abs(b['input'][:, :d]).sum() > 0      # no pose inputs
         assert np.array_equal(a['input'][:, d:], b['input'][:, d:])                        # the same call inputs
         assert np.array_equal(a['vocal_y_state'], b['vocal_y_state'])
+        # and no encoders for them (batch normalisation on constant inputs explodes): the calls are the only group
+        assert list(blind.get_input_shapes()[0]) == list(blind.get_input_shapes()[1]) == ['vocal']
+        assert list(blind.get_input_shapes()[0]['vocal']) == [d, blind.d_input]
+        assert set(seen.get_input_shapes()[0]) == set(seen.base.get_input_shapes()[0]) | {'vocal'}
+        from apf.models import ObsEmbedding
+        idx, szs = blind.get_input_shapes()
+        emb = ObsEmbedding(d_model=8, input_idx=idx, input_szs=szs, embedding_types={}, embedding_params={})
+        assert list(emb.encoder_dict) == ['vocal'] and emb(torch.from_numpy(a['input'])[None]).shape[-1] == 8
 
 
 def test_sampling_follows_the_logits():

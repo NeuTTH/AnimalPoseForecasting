@@ -21,7 +21,8 @@ config['vocal'] (absent or null: no calls anywhere):
                   cross-entropy beside the pose loss, apart from `weight`. Scored only at onsets whose call has
                   the code.                                                                        []
     pose_inputs   false: every other input group (movement, pose, senses) is zero in every frame, so the model
-                  sees the call inputs only: a call-only sequence model (the baseline without pose)   true
+                  sees the call inputs only: a call-only sequence model (the baseline without pose). The
+                  model then has no encoders for those groups (since vocal-v8; before, it did not learn)   true
     pose_weight   weight of the pose loss in training (0 with pose_inputs false: only calls are learned)   1.0
 A channel 'heard:<code>:<classes>' in `inputs` is the code of the call in progress in the pair (the sidecar's
 p_<code>), one-hot, whoever calls: `classes` columns, all 0 when no call is in progress or it has no code.
@@ -313,6 +314,12 @@ class VocalDataset(torch.utils.data.Dataset):
         if self.n_in:
             self.input_idx['vocal'] = [base.d_input, self.d_input]
             self.input_szs['vocal'] = (self.n_in,)
+        if not self.v['pose_inputs']:
+            # no encoders for the zeroed groups: their batch normalisation has no variance to divide by, and its
+            # exploding gradients, through the clipping of the total norm, stop the rest of the model from learning
+            assert self.n_in, 'pose_inputs false needs call inputs'
+            self.input_idx = type(idx)(vocal=self.input_idx['vocal'])
+            self.input_szs = type(szs)(vocal=self.input_szs['vocal'])
 
     def get_input_shapes(self):
         return self.input_idx, self.input_szs
