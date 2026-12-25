@@ -269,6 +269,11 @@ def main():
     # saved with the models, via model.config
     res['config']['code_version'] = version
     res['val_dataset'] = restrict_val_sessions(res['config'], res['val_dataset'])
+    if res['config'].get('engagement_memory'):
+        # labmouse: an input group joined to the windows as they are loaded; the cached datasets are untouched
+        from mousellm import memory
+        for k in ('train_dataset', 'val_dataset'):
+            res[k] = memory.wrap(res[k], res['config'])
     if res['config'].get('lookahead'):
         # labmouse: training-only look-ahead targets, computed from the poses the datasets hold
         from mousellm.lookahead import LookaheadDataset
