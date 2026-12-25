@@ -3,6 +3,7 @@ state predicts where the mouse will be, and how far from its partner, some frame
 model: model files, rollouts and evaluations are unchanged.
 
 config['lookahead'] (null = off; written by the project's training/make_lookahead_bins.py):
+    kind            'movement' (default, below) or 'engaged' (whether the pair stays together: mousellm/engaged.py)
     horizons        frames ahead, e.g. [5, 15, 30]
     weight          w in loss = main loss + w * n * cross-entropy, n the frames the main loss sums over; the cross-entropy is
                     averaged over the valid frames of each target, then over targets
@@ -28,6 +29,16 @@ INVALID = -1
 
 def target_names(horizons) -> list[str]:
     return [f'{n}_{h}' for h in horizons for n in NAMES]
+
+
+def kind_of(spec: dict):
+    """ (names of the targets, their Targets class) of config['lookahead']. """
+    kind = spec.get('kind', 'movement')
+    if kind == 'engaged':
+        from mousellm import engaged
+        return engaged.target_names(spec['horizons']), engaged.Targets
+    assert kind == 'movement', f'unknown look-ahead kind {kind!r}'
+    return target_names(spec['horizons']), Targets
 
 
 def base(dataset):
@@ -88,8 +99,9 @@ class LookaheadDataset(torch.utils.data.Dataset):
     def __init__(self, dataset, spec: dict):
         self.dataset = dataset
         edges = [np.asarray(e, float) for e in spec['edges']]
-        assert len(edges) == 4 * len(spec['horizons'])
-        self.targets = {id(p): Targets(p, spec['horizons'], edges) for p in base(dataset)}
+        names, cls = kind_of(spec)
+        assert len(edges) == len(names)
+        self.targets = {id(p): cls(p, spec['horizons'], edges) for p in base(dataset)}
 
     def __len__(self):
         return len(self.dataset)
@@ -119,7 +131,7 @@ class Lookahead:
 
     def __init__(self, spec: dict, d_model: int, device, optimizer_args: dict, num_training_steps: int, seed: int = 0):
         from apf.training import WarmupLinearLR
-        self.spec, self.names, self.weight = spec, target_names(spec['horizons']), float(spec['weight'])
+        self.spec, self.names, self.weight = spec, kind_of(spec)[0], float(spec['weight'])
         self.n_bins = [len(e) + 1 for e in spec['edges']]
         self.k = max(self.n_bins)
         with torch.random.fork_rng(devices=[device] if torch.device(device).type == 'cuda' else []):       # the model's random draws stay as without a head
