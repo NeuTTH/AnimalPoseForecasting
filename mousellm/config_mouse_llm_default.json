@@ -78,6 +78,8 @@
     "lookahead": null,
     "_comment_engagement_memory": "labmouse: true = the input group 'memory', how long the pair has been together, how long since, shares of the last 10 and 60 s (mousellm/memory.py)",
     "engagement_memory": false,
+    "_comment_intent": "labmouse: true = the input group 'intent', whether this mouse is going to leave its partner, predicted by the head of lookahead kind 'intent' (mousellm/intent.py)",
+    "intent": false,
     "_comment_init_weights_file": "labmouse (speed hill-climb): null, or a model file whose weights a new run starts from, with a new optimizer and schedule (flyllm.batch_train); unlike --restartmodelfile",
     "init_weights_file": null,
     "_comment_wall_touch": "labmouse: add 12 (one per modeled keypoint) wall-touch sensory features, clip(1 - d / body length, 0, 2) with d the keypoint's signed distance to the nearest wall (mousellm.config.apply_config)",

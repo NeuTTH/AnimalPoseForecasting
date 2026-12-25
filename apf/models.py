@@ -719,11 +719,11 @@ class TransformerModel(torch.nn.Module):
         # config, primarily for book-keeping
         self.config = config
 
-        # labmouse: the 'memory' input group (mousellm.memory) starts at zero, so that the model starts as one without it
-        if (config or {}).get('engagement_memory') and input_idx is not None and 'memory' in input_idx:
-            emb = self.encoder.encoder_dict['memory']
-            torch.nn.init.zeros_(emb.weight)
-            torch.nn.init.zeros_(emb.bias)
+        # labmouse: the input groups 'memory' (mousellm.memory) and 'intent' (mousellm.intent) start at zero, so that the model starts as one without them
+        for key, group in (('engagement_memory', 'memory'), ('intent', 'intent')):
+            if (config or {}).get(key) and input_idx is not None and group in input_idx:
+                torch.nn.init.zeros_(self.encoder.encoder_dict[group].weight)
+                torch.nn.init.zeros_(self.encoder.encoder_dict[group].bias)
 
         self.init_weights()
 

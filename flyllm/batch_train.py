@@ -274,7 +274,13 @@ def main():
         from mousellm import memory
         for k in ('train_dataset', 'val_dataset'):
             res[k] = memory.wrap(res[k], res['config'])
-    if res['config'].get('lookahead'):
+    if res['config'].get('intent'):
+        # labmouse: an input group and the target of the head that predicts it (config['lookahead'] of kind 'intent')
+        from mousellm.intent import IntentDataset
+        assert (res['config'].get('lookahead') or {}).get('kind') == 'intent', "config['intent'] needs lookahead of kind 'intent'"
+        for k in ('train_dataset', 'val_dataset'):
+            res[k] = IntentDataset(res[k], train=k == 'train_dataset')
+    elif res['config'].get('lookahead'):
         # labmouse: training-only look-ahead targets, computed from the poses the datasets hold
         from mousellm.lookahead import LookaheadDataset
         for k in ('train_dataset', 'val_dataset'):

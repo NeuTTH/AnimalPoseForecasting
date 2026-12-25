@@ -3,7 +3,7 @@ state predicts where the mouse will be, and how far from its partner, some frame
 model: model files, rollouts and evaluations are unchanged.
 
 config['lookahead'] (null = off; written by the project's training/make_lookahead_bins.py):
-    kind            'movement' (default, below) or 'engaged' (whether the pair stays together: mousellm/engaged.py)
+    kind            'movement' (default, below) 'engaged' (whether the pair stays together: mousellm/engaged.py) or 'intent' (mousellm/intent.py)
     horizons        frames ahead, e.g. [5, 15, 30]
     weight          w in loss = main loss + w * n * cross-entropy, n the frames the main loss sums over; the cross-entropy is
                     averaged over the valid frames of each target, then over targets
@@ -37,6 +37,8 @@ def kind_of(spec: dict):
     if kind == 'engaged':
         from mousellm import engaged
         return engaged.target_names(spec['horizons']), engaged.Targets
+    if kind == 'intent':                                        # targets come with the inputs (mousellm.intent.IntentDataset)
+        return ['leave'], None
     assert kind == 'movement', f'unknown look-ahead kind {kind!r}'
     return target_names(spec['horizons']), Targets
 
