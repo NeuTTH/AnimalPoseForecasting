@@ -489,6 +489,67 @@ def test_rollout_fed_the_real_next_states_reproduces_the_real_channels_and_calls
         assert sim.orphans == 0
 
 
+MEM = ['onset', 'mem:2', 'mem:30']
+
+
+def test_memory_is_a_decaying_rate_of_calls_with_a_known_caller_from_the_session_start():
+    with tempfile.TemporaryDirectory() as tmp:
+        on, act, span, vid = write_sidecar(tmp)
+        v = vocal.spec({'vocal': {'sidecar_dir': tmp, 'inputs': MEM, 'mem_start': 0.4}})
+        part = vocal.Part(np.concatenate([vid, vid]), os.path.join(tmp, 'file_usv.npz'), None, v)
+        d = np.exp(-1 / (30 * 2.))
+        want = np.empty(T)
+        for t in range(T):                                        # by hand, session by session, unassigned calls left out
+            prev = 0.4 if t in (0, 200) else want[t - 1]
+            want[t] = prev * d + (1 - d) * 30 * bool(on[t, :2].any())
+        assert on[:, 2].any() and np.allclose(part.mem['mem:2'], want, atol=1e-6)
+        x, _ = part.chunk(T + 230, 60, 1)                         # a mirrored copy has its session's memory
+        assert np.allclose(x[:, 1], np.log1p(60 * want[230:290]), atol=1e-5)
+        assert np.array_equal(part.chunk(230, 60, 0)[0], x)       # the same for both mice: it does not say who called
+
+
+def test_rollout_carries_the_memory_on_as_the_training_input_has_it():
+    with tempfile.TemporaryDirectory() as tmp:
+        for keep_unassigned in (False, True):                     # calls without a caller are not in the memory: no matter
+            part, v = _sim_part(tmp, MEM, no_unassigned=not keep_unassigned)
+            for s, W, burn in ((10, 180, 30), (200, 190, 16)):
+                real = [part.chunk(s, W, a) for a in (0, 1)]
+                sim = vocal.Sim(part, seed=0)
+                got = [sim.start(s, W, burn, [0, 1])]
+                for cf in range(burn, W):
+                    z = np.stack([_onehot(2 * (part.act[s + cf, a]) - (part.on[s + cf, a] > 0), 3) for a in (0, 1)])
+                    got.append(sim.step(cf, z)[:, None])
+                got = np.concatenate(got, axis=1)
+                assert np.allclose(got[..., 1:], np.stack([r[0] for r in real])[..., 1:], atol=1e-5)
+        silent = vocal.Sim(part, seed=0)                          # and it follows the sampled calls, not the real ones
+        silent.start(10, 180, 30, [0, 1])
+        y = np.concatenate([silent.step(cf, np.stack([_onehot(0, 3)] * 2))[:1] for cf in range(30, 180)])
+        assert part.on[40:190, :2].any() and (np.diff(y[:, 1]) < 0).all()
+
+
+def test_memory_of_a_cut_file_is_the_full_recordings():
+    with tempfile.TemporaryDirectory() as tmp:
+        on, act, span, vid = write_sidecar(tmp)
+        v = vocal.spec({'vocal': {'sidecar_dir': tmp, 'inputs': MEM, 'mem_start': 0.4}})
+        full = vocal.Part(vid, os.path.join(tmp, 'file_usv.npz'), None, v)
+        src = np.concatenate([np.arange(120, 160), np.arange(30, 70), np.arange(300, 340)])
+        with np.load(os.path.join(tmp, 'file_usv.npz')) as z:
+            arr = {k: z[k] for k in z.files}
+        cut = {k: x[src] for k, x in {**arr, **vocal.excerpt_memory(arr['onset'], vid, [2, 30])}.items()}
+        name = os.path.join(tmp, 'cut_usv.npz')
+        np.savez(name, src_frame=src, **cut)
+        part = vocal.Part(vid[src], name, None, v)
+        for m in ('mem:2', 'mem:30'):
+            assert np.allclose(part.mem[m], full.mem[m][src], atol=1e-5)
+        np.savez(name, src_frame=src, **{k: x[src] for k, x in arr.items()})
+        try:                                                      # without it: refused, not silently wrong
+            vocal.Part(vid[src], name, None, v)
+        except AssertionError as e:
+            assert 'mem_2' in str(e)
+        else:
+            raise RuntimeError('a cut file without its memory was accepted')
+
+
 def test_rollout_keeps_a_replayed_mouse_calls_and_drops_calls_without_an_emitter():
     with tempfile.TemporaryDirectory() as tmp:
         part, v = _sim_part(tmp, ['onset', 'active'], coding=None, no_unassigned=False)

@@ -24,8 +24,15 @@ config['vocal'] (absent or null: no calls anywhere):
                   sees the call inputs only: a call-only sequence model (the baseline without pose). The
                   model then has no encoders for those groups (since vocal-v8; before, it did not learn)   true
     pose_weight   weight of the pose loss in training (0 with pose_inputs false: only calls are learned)   1.0
+    mem_start     what the slow call memory (below) holds before a session's first frame, calls per second  0.0
 A channel 'heard:<code>:<classes>' in `inputs` is the code of the call in progress in the pair (the sidecar's
 p_<code>), one-hot, whoever calls: `classes` columns, all 0 when no call is in progress or it has no code.
+A channel 'mem:<seconds>' is a slow call memory: the pair's recent call rate, an exponentially decaying mean with that
+time constant over the whole session so far, as log(1 + calls per minute).  It reaches further back than the frames the
+model sees, and than LOOK.  It counts the calls with a known caller, of either mouse, and does not say who called: those
+are the calls the model is trained to make, so in a rollout, where every call is a sampled one, it keeps its meaning.
+In a data file cut from longer recordings (its sidecar has `src_frame`) the memory of the full recording is read from
+the sidecar (mem_<seconds>, started at 0, and mem_age: excerpt_memory).
 
 Time: input frame t carries the calls of frame t; the labels at t are about frame t + 1, as the movement labels.
 
@@ -42,7 +49,8 @@ import torch
 
 LOG = logging.getLogger(__name__)
 
-LOOK = 300                                     # frames of history a channel may use (10 s at 30 Hz)
+FPS = 30.
+LOOK = 300                                     # frames of history a channel may use (10 s at 30 Hz); not 'mem'
 TRACES = {'trace3': 3., 'trace15': 15., 'trace60': 60., 'trace300': 300.}
 CHANNELS = ['onset', 'active',                 # a call of the pair starts / is in progress in this frame
             'own_onset', 'own_active',         # ... of this mouse
@@ -53,13 +61,49 @@ CHANNELS = ['onset', 'active',                 # a call of the pair starts / is 
 DUR_EDGES = np.array([1, 2, 3, 4, 7])          # frames spanned -> class: 1, 2, 3, 4-6, >= 7
 HEADS = {'onset': 2, 'dur': len(DUR_EDGES), 'state': 3, 'pair': 2, 'soon15': 2, 'soon60': 2}
 DEFAULTS = {'inputs': ['onset', 'active'], 'coding': 'onset+dur', 'aux': [], 'weight': 1.0, 'shuffle': None,
-            'zero_init': True, 'content': [], 'pose_inputs': True, 'pose_weight': 1.0}
+            'zero_init': True, 'content': [], 'pose_inputs': True, 'pose_weight': 1.0,
+            'mem_start': 0.}
 
 
 def heard(name: str) -> tuple[str, int] | None:
     """ ('code', classes) of a 'heard:<code>:<classes>' channel name, else None. """
     parts = name.split(':')
     return (parts[1], int(parts[2])) if len(parts) == 3 and parts[0] == 'heard' else None
+
+
+def memory(name: str) -> float | None:
+    """ The time constant (s) of a 'mem:<seconds>' channel name, else None. """
+    parts = name.split(':')
+    return float(parts[1]) if len(parts) == 2 and parts[0] == 'mem' else None
+
+
+def memory_step(rate, started, tau: float):
+    """ The memory (calls per second) one frame on: rate after the frame before, started: whether a call with a known
+    caller starts in this frame. """
+    d = np.exp(-1. / (FPS * tau))
+    return rate * d + (1. - d) * FPS * started
+
+
+def memory_series(started: np.ndarray, starts, ends, tau: float, start: float = 0.) -> np.ndarray:
+    """ (T,) the memory after every frame (that frame's call included), begun at `start` before each session's first
+    frame. started: (T,) bool; starts, ends: the sessions' first frames and ends. """
+    from scipy.signal import lfilter
+    d = np.exp(-1. / (FPS * tau))
+    out = np.empty(len(started), np.float64)
+    for a, b in zip(starts, ends):
+        out[a:b] = lfilter([(1. - d) * FPS], [1., -d], started[a:b].astype(np.float64), zi=[d * start])[0]
+    return out
+
+
+def excerpt_memory(onset: np.ndarray, videoidx: np.ndarray, taus) -> dict:
+    """ What the sidecar of a data file cut from this one must carry for the memory channels, per frame of this file:
+    {'mem_<seconds>': the memory begun at 0, 'mem_age': frames since the session's first frame}.  onset: (T, 2). """
+    change = np.flatnonzero(np.diff(videoidx)) + 1
+    starts, ends = np.concatenate([[0], change]), np.concatenate([change, [len(videoidx)]])
+    on = np.asarray(onset)[:, :2].astype(bool).any(1)
+    out = {f'mem_{tau:g}': memory_series(on, starts, ends, tau) for tau in taus}
+    out['mem_age'] = np.arange(len(videoidx)) - np.repeat(starts, ends - starts)
+    return out
 
 
 def n_channels(v: dict) -> int:
@@ -76,13 +120,15 @@ def spec(config: dict | None) -> dict | None:
     assert not unknown, f'unknown vocal settings {sorted(unknown)}'
     out = {**DEFAULTS, **v}
     assert out.get('sidecar_dir'), "config['vocal'] needs sidecar_dir"
-    bad = [c for c in out['inputs'] if c not in CHANNELS and not heard(c)]
+    bad = [c for c in out['inputs'] if c not in CHANNELS and not heard(c) and not memory(c)]
     assert not bad, f'unknown vocal input channels {bad}; known: {CHANNELS}'
     assert out['coding'] in ('onset+dur', 'onset', 'state3', None), f"unknown vocal coding {out['coding']}"
     assert all(a in ('pair', 'soon15', 'soon60') for a in out['aux']), f"unknown vocal aux outputs {out['aux']}"
     assert out['shuffle'] in (None, 'transplant', 'half'), f"unknown vocal shuffle {out['shuffle']}"
     out['pose_inputs'], out['pose_weight'] = bool(out['pose_inputs']), float(out['pose_weight'])
     assert out['pose_weight'] >= 0, 'pose_weight must not be negative'
+    out['mem_start'] = float(out['mem_start'])
+    assert out['mem_start'] >= 0, 'mem_start must not be negative'
     content = []
     for c in out['content'] or []:
         assert set(c) <= {'code', 'classes', 'weight'} and 'code' in c and int(c.get('classes', 0)) > 1, \
@@ -124,12 +170,13 @@ def duration_frames(cls: int, rng: np.random.Generator) -> int:
 
 
 def channels(names: list[str], on: np.ndarray, act: np.ndarray, lo: int, s: int, e: int, agent: int,
-             sex: tuple = (0, 0), prog: dict | None = None) -> np.ndarray:
+             sex: tuple = (0, 0), prog: dict | None = None, mem: dict | None = None) -> np.ndarray:
     """ The input channels of frames [s, e) for one mouse, (e - s, len(names)) float32.
 
     on, act: (T, 3) call onsets / calls in progress per frame for mouse 0, mouse 1 and calls without an emitter.
     lo: the first frame history may use (the session's start; at most LOOK frames before s are read).
     prog: for 'heard:<code>:<classes>' channels, {code: (T,) the code of the call in progress in each frame}.
+    mem: for 'mem:<seconds>' channels, {channel name: (T,) the memory after each frame, calls per second}.
     Every channel of frame t depends on frames <= t only. """
     lo = max(lo, s - LOOK)
     o, a = on[lo:e].astype(bool), act[lo:e].astype(bool)
@@ -150,7 +197,9 @@ def channels(names: list[str], on: np.ndarray, act: np.ndarray, lo: int, s: int,
             oh[np.flatnonzero(ok), x[ok] - 1] = 1
             cols.extend(oh[k:].T)
             continue
-        if n == 'onset':
+        if memory(n):
+            c = np.log1p(60. * mem[n][lo:e])
+        elif n == 'onset':
             c = pair_on
         elif n == 'active':
             c = pair_act
@@ -240,6 +289,14 @@ class Part:
             assert not missing, f'{sidecar} has no {missing}: build it with content codes (vfvocal calls --qlvm)'
             codes = {c: z[f'c_{c}'] for c in need_c}
             prog = {c: z[f'p_{c}'] for c in need_p}
+            mems = [n for n in v['inputs'] if memory(n)]
+            cut = 'src_frame' in z.files                       # a file cut from longer recordings: see the module docstring
+            if mems and cut:
+                missing = [k for k in ['mem_age'] + [f'mem_{memory(n):g}' for n in mems] if k not in z.files]
+                assert not missing, f'{sidecar} is cut from longer recordings and has no {missing} (excerpt_memory)'
+                assert not v['shuffle'], 'no call memory for shuffled calls of a file cut from longer recordings'
+                mem = {n: z[f'mem_{memory(n):g}'] + v['mem_start'] * np.exp(-(z['mem_age'] + 1.) / (FPS * memory(n)))
+                       for n in mems}
         T, Td = len(vid), len(frame_videoidx)
         assert Td in (T, 2 * T) and np.array_equal(np.asarray(frame_videoidx[:T], np.int64), vid), \
             f'{sidecar} does not match the dataset frames ({T} sidecar frames, {Td} dataset frames)'
@@ -274,10 +331,13 @@ class Part:
                     src[a_:b_] = starts[k] + np.arange(n) % (ends[k] - starts[k])
             on, act, span, has = on[src], act[src], span[src], has[src]
             codes, prog = {c: x[src] for c, x in codes.items()}, {c: x[src] for c, x in prog.items()}
+        if mems and not cut:                                   # after a shuffle: the memory of the calls it hears
+            mem = {n: memory_series(on[:, :2].any(1), starts, ends, memory(n), v['mem_start']) for n in mems}
         rep = Td // T
         self.T = T
         self.on, self.act, self.span, self.has = on, act, span, has
         self.codes, self.prog = codes, prog
+        self.mem = {n: mem[n].astype(np.float32) for n in mems}
         self.run0, self.run1, self.sex, self.rep = run0, run1, sex, rep
         self.v = v
 
@@ -287,7 +347,7 @@ class Part:
         e = s + int(duration)
         assert e <= self.T, 'a window runs past the data file'
         x = channels(self.v['inputs'], self.on, self.act, int(self.run0[s]), s, e, int(agent),
-                     tuple(int(k) for k in self.sex[s]), self.prog)
+                     tuple(int(k) for k in self.sex[s]), self.prog, self.mem)
         y = labels(self.v, self.on, self.act, self.span, self.has, int(self.run1[s]), s, e, int(agent), self.codes)
         return x, y
 
@@ -390,6 +450,9 @@ class Sim:
         e, b0 = s + track_len, s + burn_in - self.off
         self.on, self.act = p.on[self.off:e].copy(), p.act[self.off:e].copy()
         self.prog = {c: p.prog[c][self.off:e].copy() for c in self.hcodes}
+        self.mem = {n: x[self.off:e].copy() for n, x in p.mem.items()}
+        for x in self.mem.values():                                # after the burn-in: carried on by step
+            x[b0:] = np.nan
         assert not set(self.donor) & set(self.agents), 'a simulated mouse cannot be swapped'
         cleared = self.agents + [2] + list(self.donor)             # the future of these is not this window's
         keep = np.zeros(e - self.off, bool)                        # frames whose real call in progress stays
@@ -418,7 +481,7 @@ class Sim:
         self.sex_sim = tuple(sex)                                  # the sexes from the end of the burn-in on
         self.last, self.cur = {}, {}
         return np.stack([channels(self.v['inputs'], self.on, self.act, self.lo, s - self.off, b0, a, self.sex,
-                                  self.prog) for a in self.agents])
+                                  self.prog, self.mem) for a in self.agents])
 
     def step(self, curr_frame: int, logits: np.ndarray | None) -> np.ndarray:
         """ Samples the simulated mice's calls of frame curr_frame (counted from the rollout's start) from the vocal
@@ -462,8 +525,11 @@ class Sim:
                 if frames is not None and a in self.cur:           # both mice hear it while it lasts
                     for c in self.hcodes:
                         self.prog[c][frames] = self.cur[a].get(c, 0)
-        return np.concatenate([channels(v['inputs'], self.on, self.act, self.lo, g, g + 1, a, self.sex_sim, self.prog)
-                               for a in self.agents])
+        for n, x in self.mem.items():                              # the calls of this frame, sampled and replayed
+            assert np.isfinite(x[g - 1]), 'a rollout steps through every frame in order'
+            x[g] = memory_step(x[g - 1], self.on[g, :2].any(), memory(n))
+        return np.concatenate([channels(v['inputs'], self.on, self.act, self.lo, g, g + 1, a, self.sex_sim, self.prog,
+                                        self.mem) for a in self.agents])
 
 
 def wrap(dataset, stems: list[str], config: dict):
